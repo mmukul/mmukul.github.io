@@ -720,7 +720,6 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote}${emailNote} VPS provisioning remains disabled.`});
     }
 
-    }
     if(action==="estimate") {
       const students=Number(body.student_count), days=Number(body.duration_days);
       if(!Number.isInteger(students)||students<1||students>500||!Number.isInteger(days)||days<1||days>365)
