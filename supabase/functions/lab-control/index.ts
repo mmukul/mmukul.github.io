@@ -91,7 +91,7 @@ Deno.serve(async (req) => {
 
     // Send one approval notification per allocated student workspace. Email failure never
     // rolls back an already-committed approval. Delivery attempts are recorded server-side.
-    const sendApprovalNotifications = async (deploymentId: string) => {
+    const sendApprovalNotifications = async (deploymentId: string, forceResend = false) => {
       const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
         .select("id,course_name,student_count,status,expires_at").eq("id",deploymentId).single();
       if(deploymentError||!deployment) throw new Error("Approved deployment could not be loaded for email notification.");
@@ -101,14 +101,14 @@ Deno.serve(async (req) => {
       if(workspaceError) throw new Error(`Unable to load approved student workspaces: ${workspaceError.message}`);
       const resendKey=Deno.env.get("RESEND_API_KEY")||"";
       const from=Deno.env.get("LAB_NOTIFICATION_FROM_EMAIL")||Deno.env.get("CERTIFICATE_FROM_EMAIL")||"";
-      if(!resendKey||!from) return {sent:0,failed:(workspaces||[]).length,not_configured:true};
+      if(!resendKey||!from) return {sent:0,skipped:0,failed:(workspaces||[]).length,not_configured:true};
       const esc=(value:unknown)=>String(value??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
       const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\/$/,"");
-      let sent=0,failed=0;
+      let sent=0,skipped=0,failed=0;
       for(const workspace of workspaces||[]) {
         const {data:existing}=await admin.from("lab_notification_events").select("id,status")
           .eq("deployment_id",deploymentId).eq("workspace_id",workspace.id).eq("event_type","student_approval").maybeSingle();
-        if(existing?.status==="sent"){sent++;continue;}
+        if(existing?.status==="sent"&&!forceResend){skipped++;continue;}
         const {data:userResult,error:userError}=await admin.auth.admin.getUserById(workspace.student_id);
         const email=userResult?.user?.email?.trim().toLowerCase()||"";
         const eventPayload={deployment_id:deploymentId,workspace_id:workspace.id,student_id:workspace.student_id,
@@ -138,7 +138,7 @@ In the meantime, visit the Student Portal to check your workspace status and fol
 
 Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your hands-on learning journey!`;
         try{
-          const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json","Idempotency-Key":`lab-approval-${deploymentId}-${workspace.id}`},body:JSON.stringify({from,to:[email],subject:`Your NextGen Cloud Lab is Approved – ${deployment.course_name}`,html,text:textBody}),signal:AbortSignal.timeout(12000)});
+          const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json","Idempotency-Key":`lab-approval-${deploymentId}-${workspace.id}-${forceResend?crypto.randomUUID():"initial"}`},body:JSON.stringify({from,to:[email],subject:`Your NextGen Cloud Lab is Approved – ${deployment.course_name}`,html,text:textBody}),signal:AbortSignal.timeout(12000)});
           const responseBody=await response.json().catch(()=>({}));
           if(!response.ok) throw new Error(`Resend returned HTTP ${response.status}`);
           await admin.from("lab_notification_events").update({status:"sent",resend_id:responseBody.id||null,sent_at:new Date().toISOString(),attempts:Number(event.attempts||0)+1,error_message:null,updated_at:new Date().toISOString()}).eq("id",event.id);
@@ -148,7 +148,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
           console.error("student approval email failed",JSON.stringify({deployment_id:deploymentId,workspace_id:workspace.id}));failed++;
         }
       }
-      return {sent,failed,not_configured:false};
+      return {sent,skipped,failed,not_configured:false};
     };
 
     // E2E Networks read-only API integration. This allowlist contains GET calls only.
@@ -617,9 +617,9 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     if(action==="retry_approval_email") {
       const id=String(body.deployment_id||"").trim();
       if(!/^[0-9a-f-]{36}$/i.test(id)) return json({success:false,error:"Enter a valid deployment ID."},400);
-      const result=await sendApprovalNotifications(id);
+      const result=await sendApprovalNotifications(id,true);
       return json({success:result.failed===0&&!result.not_configured,approval_email:result,
-        message:result.not_configured?"Configure Resend secrets before retrying approval emails.":`Approval email retry completed: ${result.sent} sent, ${result.failed} failed.`},result.not_configured?503:200);
+        message:result.not_configured?"Configure Resend secrets before retrying approval emails.":`Approval email retry completed: ${result.sent} sent, ${result.skipped||0} already sent (skipped), ${result.failed} failed.`},result.not_configured?503:200);
     }
     if(action==="approve"||action==="reject"||action==="reopen") {
       const id=String(body.deployment_id||"").trim();
@@ -654,7 +654,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         ? ` Only ${allocated} of ${approvalResult.requested_students} requested learner workspaces were eligible; review enrolments and assignments.`
         : "";
       const emailResult=await sendApprovalNotifications(id);
-      const emailNote=emailResult.not_configured?" Approval email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.":emailResult.failed?` Approval email sent to ${emailResult.sent} learner(s); ${emailResult.failed} failed and can be retried.`:` Approval email sent to ${emailResult.sent} learner(s).`;
+      const emailNote=emailResult.not_configured?" Approval email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.":emailResult.failed?` Approval email sent to ${emailResult.sent} learner(s); ${emailResult.failed} failed and can be retried.`:emailResult.sent?` Approval email sent to ${emailResult.sent} learner(s).`:emailResult.skipped?` Approval email was already sent to ${emailResult.skipped} learner(s); no duplicate email was sent.`:" Approval email was not required for this deployment.";
       return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,approval_email:emailResult,
         message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote}${emailNote} VPS provisioning remains disabled.`});
     }
