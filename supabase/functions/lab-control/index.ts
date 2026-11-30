@@ -444,13 +444,13 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       stage="e2e_create_workspace_node";
       if(!e2eWriteAllowed()) return json({success:false,error:"Cloud provisioning is disabled. Validate the connection and enable authorized write access in server settings."},409);
       const cutoffProvider=new Date(Date.now()-30*60*1000).toISOString();
-      const cutoffHost=new Date(Date.now()-24*60*60*1000).toISOString();
-      const [{data:providerRun,error:providerRunError},{data:hostRun,error:hostRunError}]=await Promise.all([
-        admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","pre_provision").gte("created_at",cutoffProvider).order("created_at",{ascending:false}).limit(1).maybeSingle(),
-        admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","host").gte("created_at",cutoffHost).order("created_at",{ascending:false}).limit(1).maybeSingle()
-      ]);
-      if(providerRunError||hostRunError) throw new Error("Infrastructure preflight history is unavailable. Apply migration 20261130_infrastructure_preflight_v319.sql before provisioning.");
-      if(!providerRun||providerRun.status!=="passed"||!hostRun||hostRun.status!=="passed") return json({success:false,error:"Provisioning blocked: the latest E2E pre-provision check (within 30 minutes) and latest VPS host pre-installation report (within 24 hours) must both pass."},409);
+      const {data:providerRun,error:providerRunError}=await admin.from("infrastructure_preflight_runs")
+        .select("id,status,created_at").eq("scope","pre_provision").gte("created_at",cutoffProvider)
+        .order("created_at",{ascending:false}).limit(1).maybeSingle();
+      if(providerRunError) throw new Error("Infrastructure preflight history is unavailable. Apply migration 20261130_infrastructure_preflight_v319.sql before provisioning.");
+      // A host report cannot exist until a VPS has been created. Only the pre-provision
+      // gate is required to create the VPS; the host gate is enforced before readiness.
+      if(!providerRun||providerRun.status!=="passed") return json({success:false,error:"Provisioning blocked: the latest pre-provision infrastructure check (within 30 minutes) must pass before creating a cloud instance."},409);
       const workspaceId=String(body.workspace_id||"").trim();
       const workspace=await getInternalWorkspace(workspaceId);
       if(workspace.provider_instance_id) return json({success:false,error:"This workspace already has a cloud instance. Refresh its status instead of creating a duplicate."},409);
@@ -655,6 +655,12 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(!(allowed[current.status]||[]).includes(nextStatus)) return json({success:false,error:`Cannot change workspace from ${current.status} to ${nextStatus}.`},409);
       let workspaceUrl:string|null=null;
       if(nextStatus==="ready") {
+        const hostCutoff=new Date(Date.now()-24*60*60*1000).toISOString();
+        const {data:hostRun,error:hostRunError}=await admin.from("infrastructure_preflight_runs")
+          .select("id,status,created_at").eq("scope","host").gte("created_at",hostCutoff)
+          .order("created_at",{ascending:false}).limit(1).maybeSingle();
+        if(hostRunError) throw new Error("Host pre-installation report history is unavailable. Apply the infrastructure preflight migration and rerun host validation.");
+        if(!hostRun||hostRun.status!=="passed") return json({success:false,error:"Workspace readiness blocked: the latest VPS host pre-installation and security checks (within 24 hours) must pass before enabling student access."},409);
         const candidate=String(body.workspace_url||"").trim();
         let parsed:URL; try{parsed=new URL(candidate);}catch{return json({success:false,error:"Enter a valid HTTPS workspace URL."},400);}
         if(parsed.protocol!=="https:"||!parsed.hostname||parsed.username||parsed.password) return json({success:false,error:"Workspace URL must be a valid HTTPS URL without embedded credentials."},400);
