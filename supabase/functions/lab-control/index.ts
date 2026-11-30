@@ -1,4 +1,4 @@
-// NextGen Lab Control — v315 approval email notification patch based on v314 E2E baseline.
+// NextGen Lab Control — v316 improved approval email content based on v315 E2E baseline.
 // Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. Never expose these to the browser.
 // E2E read/write actions are server-side gated by E2E_WRITE_ENABLED.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -120,9 +120,25 @@ Deno.serve(async (req) => {
           await admin.from("lab_notification_events").update({status:"failed",attempts:Number(event.attempts||0)+1,error_message:"Student email address is unavailable in Supabase Auth.",updated_at:new Date().toISOString()}).eq("id",event.id);
           failed++;continue;
         }
-        const html=`<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#17243b"><h2>Your NextGen Cloud Lab is approved</h2><p>Your lab request has been approved by the NextGen team.</p><table style="border-collapse:collapse;width:100%"><tr><td style="padding:8px;border-bottom:1px solid #ddd">Course</td><td style="padding:8px;border-bottom:1px solid #ddd"><strong>${esc(deployment.course_name)}</strong></td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Workspace status</td><td style="padding:8px;border-bottom:1px solid #ddd">${esc(workspace.status)}</td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Deployment ID</td><td style="padding:8px;border-bottom:1px solid #ddd">${esc(deployment.id)}</td></tr></table><p>Your workspace is currently queued for setup. <strong>No VPS has been provisioned yet</strong>; we will share access details when the environment is ready.</p><p>Visit the <a href="${esc(site)}/student-portal/">NextGen Student Portal</a> for updates.</p></div>`;
+        const portalUrl=`${site}/student-portal/`;
+        const html=`<div style="margin:0;padding:32px 16px;background:#f3f6fb;font-family:Arial,Helvetica,sans-serif;color:#17243b"><div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden"><div style="padding:28px 32px;background:#10213b;color:#ffffff"><p style="margin:0 0 8px;color:#9bdcff;font-size:12px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase">NextGen DevSecOps AI</p><h1 style="margin:0;font-size:25px;line-height:1.3">Your cloud lab is approved</h1></div><div style="padding:28px 32px"><p style="margin:0 0 16px;font-size:16px;line-height:1.65">Good news! Your lab workspace has been <strong>approved and is now queued for setup</strong>.</p><p style="margin:0 0 20px;font-size:15px;line-height:1.7;color:#42516a">Our team is preparing your cloud lab environment. <strong>The VPS has not yet been provisioned</strong>, so your lab access details are not available at this stage.</p><div style="margin:0 0 22px;padding:16px 18px;background:#fff8e7;border:1px solid #f2d58b;border-radius:9px"><p style="margin:0;font-size:14px;line-height:1.6;color:#624b16">We will send you another email when your environment has been successfully provisioned and is ready to use.</p></div><table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 24px;font-size:14px"><tr><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;color:#64748b">Course</td><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;font-weight:600;color:#17243b">${esc(deployment.course_name)}</td></tr><tr><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;color:#64748b">Workspace status</td><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;font-weight:600;color:#17243b">${esc(workspace.status)}</td></tr><tr><td style="padding:11px 8px;color:#64748b">Reference</td><td style="padding:11px 8px;color:#17243b;font-size:12px;word-break:break-all">${esc(deployment.id)}</td></tr></table><p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:#42516a">In the meantime, visit the Student Portal to check your workspace status and follow updates.</p><p style="margin:0 0 26px"><a href="${esc(portalUrl)}" style="display:inline-block;padding:13px 20px;border-radius:8px;background:#185abd;color:#ffffff;text-decoration:none;font-weight:700">Open Student Portal</a></p><p style="margin:0;font-size:14px;line-height:1.7;color:#42516a">Thank you for choosing <strong>NextGen DevSecOps AI</strong>. We look forward to supporting your hands-on learning journey!</p></div><div style="padding:16px 32px;background:#f8fafc;border-top:1px solid #e8edf4;color:#718096;font-size:12px">This is an automated update about your NextGen cloud lab workspace.</div></div></div>`;
+        const textBody=`Your cloud lab is approved
+
+Good news! Your lab workspace has been approved and is now queued for setup.
+
+Our team is preparing your cloud lab environment. The VPS has not yet been provisioned, so your lab access details are not available at this stage.
+
+We will send you another email when your environment has been successfully provisioned and is ready to use.
+
+Course: ${deployment.course_name}
+Workspace status: ${workspace.status}
+Reference: ${deployment.id}
+
+In the meantime, visit the Student Portal to check your workspace status and follow updates: ${portalUrl}
+
+Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your hands-on learning journey!`;
         try{
-          const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json","Idempotency-Key":`lab-approval-${deploymentId}-${workspace.id}`},body:JSON.stringify({from,to:[email],subject:`Your NextGen Cloud Lab is Approved – ${deployment.course_name}`,html}),signal:AbortSignal.timeout(12000)});
+          const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json","Idempotency-Key":`lab-approval-${deploymentId}-${workspace.id}`},body:JSON.stringify({from,to:[email],subject:`Your NextGen Cloud Lab is Approved – ${deployment.course_name}`,html,text:textBody}),signal:AbortSignal.timeout(12000)});
           const responseBody=await response.json().catch(()=>({}));
           if(!response.ok) throw new Error(`Resend returned HTTP ${response.status}`);
           await admin.from("lab_notification_events").update({status:"sent",resend_id:responseBody.id||null,sent_at:new Date().toISOString(),attempts:Number(event.attempts||0)+1,error_message:null,updated_at:new Date().toISOString()}).eq("id",event.id);
