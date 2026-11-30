@@ -1,4 +1,4 @@
-// NextGen Lab Control — v316 improved approval email content based on v315 E2E baseline.
+// NextGen Lab Control — v313 recovery patch based on the supplied v312 website archive.
 // Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. Never expose these to the browser.
 // E2E read/write actions are server-side gated by E2E_WRITE_ENABLED.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","extend","delete","destroy","workspace_update","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_submit_host"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -89,67 +89,26 @@ Deno.serve(async (req) => {
       return json({success:true,deployments,workspace_counts:workspaceCounts,total:deployments.length,source:"admin_service_role"});
     }
 
-    // Send one approval notification per allocated student workspace. Email failure never
-    // rolls back an already-committed approval. Delivery attempts are recorded server-side.
-    const sendApprovalNotifications = async (deploymentId: string, forceResend = false) => {
-      const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
-        .select("id,course_name,student_count,status,expires_at").eq("id",deploymentId).single();
-      if(deploymentError||!deployment) throw new Error("Approved deployment could not be loaded for email notification.");
-      if(deployment.status!=="approved") throw new Error("Approval emails can only be sent for approved deployments.");
-      const {data:workspaces,error:workspaceError}=await admin.from("lab_workspaces")
-        .select("id,student_id,status,expires_at").eq("deployment_id",deploymentId);
-      if(workspaceError) throw new Error(`Unable to load approved student workspaces: ${workspaceError.message}`);
-      const resendKey=Deno.env.get("RESEND_API_KEY")||"";
-      const from=Deno.env.get("LAB_NOTIFICATION_FROM_EMAIL")||Deno.env.get("CERTIFICATE_FROM_EMAIL")||"";
-      if(!resendKey||!from) return {sent:0,skipped:0,failed:(workspaces||[]).length,not_configured:true};
-      const esc=(value:unknown)=>String(value??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
-      const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\/$/,"");
-      let sent=0,skipped=0,failed=0;
-      for(const workspace of workspaces||[]) {
-        const {data:existing}=await admin.from("lab_notification_events").select("id,status")
-          .eq("deployment_id",deploymentId).eq("workspace_id",workspace.id).eq("event_type","student_approval").maybeSingle();
-        if(existing?.status==="sent"&&!forceResend){skipped++;continue;}
-        const {data:userResult,error:userError}=await admin.auth.admin.getUserById(workspace.student_id);
-        const email=userResult?.user?.email?.trim().toLowerCase()||"";
-        const eventPayload={deployment_id:deploymentId,workspace_id:workspace.id,student_id:workspace.student_id,
-          recipient_email:email||null,event_type:"student_approval",status:"pending",error_message:null,updated_at:new Date().toISOString()};
-        const {data:event,error:eventError}=await admin.from("lab_notification_events")
-          .upsert(eventPayload,{onConflict:"deployment_id,workspace_id,event_type"}).select("id,attempts").single();
-        if(eventError){console.error("approval email event could not be recorded",JSON.stringify({deployment_id:deploymentId,workspace_id:workspace.id}));failed++;continue;}
-        if(userError||!email){
-          await admin.from("lab_notification_events").update({status:"failed",attempts:Number(event.attempts||0)+1,error_message:"Student email address is unavailable in Supabase Auth.",updated_at:new Date().toISOString()}).eq("id",event.id);
-          failed++;continue;
-        }
-        const portalUrl=`${site}/student-portal/`;
-        const html=`<div style="margin:0;padding:32px 16px;background:#f3f6fb;font-family:Arial,Helvetica,sans-serif;color:#17243b"><div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden"><div style="padding:28px 32px;background:#10213b;color:#ffffff"><p style="margin:0 0 8px;color:#9bdcff;font-size:12px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase">NextGen DevSecOps AI</p><h1 style="margin:0;font-size:25px;line-height:1.3">Your cloud lab is approved</h1></div><div style="padding:28px 32px"><p style="margin:0 0 16px;font-size:16px;line-height:1.65">Good news! Your lab workspace has been <strong>approved and is now queued for setup</strong>.</p><p style="margin:0 0 20px;font-size:15px;line-height:1.7;color:#42516a">Our team is preparing your cloud lab environment. <strong>The VPS has not yet been provisioned</strong>, so your lab access details are not available at this stage.</p><div style="margin:0 0 22px;padding:16px 18px;background:#fff8e7;border:1px solid #f2d58b;border-radius:9px"><p style="margin:0;font-size:14px;line-height:1.6;color:#624b16">We will send you another email when your environment has been successfully provisioned and is ready to use.</p></div><table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 24px;font-size:14px"><tr><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;color:#64748b">Course</td><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;font-weight:600;color:#17243b">${esc(deployment.course_name)}</td></tr><tr><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;color:#64748b">Workspace status</td><td style="padding:11px 8px;border-bottom:1px solid #e8edf4;font-weight:600;color:#17243b">${esc(workspace.status)}</td></tr><tr><td style="padding:11px 8px;color:#64748b">Reference</td><td style="padding:11px 8px;color:#17243b;font-size:12px;word-break:break-all">${esc(deployment.id)}</td></tr></table><p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:#42516a">In the meantime, visit the Student Portal to check your workspace status and follow updates.</p><p style="margin:0 0 26px"><a href="${esc(portalUrl)}" style="display:inline-block;padding:13px 20px;border-radius:8px;background:#185abd;color:#ffffff;text-decoration:none;font-weight:700">Open Student Portal</a></p><p style="margin:0;font-size:14px;line-height:1.7;color:#42516a">Thank you for choosing <strong>NextGen DevSecOps AI</strong>. We look forward to supporting your hands-on learning journey!</p></div><div style="padding:16px 32px;background:#f8fafc;border-top:1px solid #e8edf4;color:#718096;font-size:12px">This is an automated update about your NextGen cloud lab workspace.</div></div></div>`;
-        const textBody=`Your cloud lab is approved
-
-Good news! Your lab workspace has been approved and is now queued for setup.
-
-Our team is preparing your cloud lab environment. The VPS has not yet been provisioned, so your lab access details are not available at this stage.
-
-We will send you another email when your environment has been successfully provisioned and is ready to use.
-
-Course: ${deployment.course_name}
-Workspace status: ${workspace.status}
-Reference: ${deployment.id}
-
-In the meantime, visit the Student Portal to check your workspace status and follow updates: ${portalUrl}
-
-Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your hands-on learning journey!`;
-        try{
-          const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json","Idempotency-Key":`lab-approval-${deploymentId}-${workspace.id}-${forceResend?crypto.randomUUID():"initial"}`},body:JSON.stringify({from,to:[email],subject:`Your NextGen Cloud Lab is Approved – ${deployment.course_name}`,html,text:textBody}),signal:AbortSignal.timeout(12000)});
-          const responseBody=await response.json().catch(()=>({}));
-          if(!response.ok) throw new Error(`Resend returned HTTP ${response.status}`);
-          await admin.from("lab_notification_events").update({status:"sent",resend_id:responseBody.id||null,sent_at:new Date().toISOString(),attempts:Number(event.attempts||0)+1,error_message:null,updated_at:new Date().toISOString()}).eq("id",event.id);
-          sent++;
-        }catch(mailError){
-          await admin.from("lab_notification_events").update({status:"failed",attempts:Number(event.attempts||0)+1,error_message:mailError instanceof Error?mailError.message:"Email delivery failed",updated_at:new Date().toISOString()}).eq("id",event.id);
-          console.error("student approval email failed",JSON.stringify({deployment_id:deploymentId,workspace_id:workspace.id}));failed++;
-        }
-      }
-      return {sent,skipped,failed,not_configured:false};
-    };
+    // Infrastructure Preflight v319. All writes use the service-role client after admin + MFA validation.
+    if(action==="preflight_latest") {
+      stage="preflight_latest";
+      const {data,error}=await admin.from("infrastructure_preflight_runs").select("id,scope,deployment_type,status,checks,summary,created_at,executed_by").order("created_at",{ascending:false}).limit(20);
+      if(error) throw new Error(`Unable to load preflight history: ${error.message}`);
+      const latest=new Map<string,any>(); for(const row of data||[]) if(!latest.has(row.scope)) latest.set(row.scope,row);
+      return json({success:true,records:[...latest.values()],history:data||[]});
+    }
+    if(action==="preflight_submit_host") {
+      stage="preflight_submit_host";
+      const report=body.report;
+      if(!report||typeof report!=="object"||Array.isArray(report)||report.schema_version!==1||!Array.isArray(report.checks)||report.checks.length<8||report.checks.length>100) return json({success:false,error:"Invalid host report. Upload the JSON generated by the v319 read-only host checker."},400);
+      const checks=report.checks.map((x:any)=>({id:String(x.id||"unknown").slice(0,80),status:["passed","failed","review","warning"].includes(x.status)?x.status:"review",message:String(x.message||"").slice(0,500)}));
+      const mandatory=checks.filter((x:any)=>["os","resources","ssh","network","k3s","docker","firewall"].includes(x.id));
+      const failed=mandatory.some((x:any)=>x.status!=="passed");
+      const status=failed?"failed":"passed";
+      const {data,error}=await admin.from("infrastructure_preflight_runs").insert({scope:"host",deployment_type:"shared",status,checks,summary:{hostname:String(report.hostname||"").slice(0,120),os:String(report.os||"").slice(0,200),kernel:String(report.kernel||"").slice(0,120),public_ip:String(report.public_ip||"").slice(0,64),private_ip:String(report.private_ip||"").slice(0,64),read_only:true,checker_version:String(report.checker_version||"unknown").slice(0,40)},executed_by:user.id}).select("id,status,created_at").single();
+      if(error) throw new Error(`Unable to save host preflight report: ${error.message}`);
+      return json({success:true,record:data,message:status==="passed"?"Host preflight passed.":`Host preflight recorded as ${status}; review blockers before installation.`});
+    }
 
     // E2E Networks read-only API integration. This allowlist contains GET calls only.
     stage = "action_dispatch";
@@ -174,6 +133,27 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(!response.ok) throw new Error(`Cloud API returned HTTP ${response.status}. Verify the server-side connection settings.`);
       return parsed;
     };
+    if(action==="preflight_run") {
+      stage="preflight_run";
+      const c=e2eConfig();
+      const checks:any[]=[];
+      const add=(id:string,ok:boolean,message:string)=>checks.push({id,status:ok?"passed":"failed",message});
+      add("credentials",e2eReady(c),e2eReady(c)?"E2E API credentials and project settings are present.":"E2E API credentials or project settings are incomplete.");
+      let plans:any[]=[]; let apiOk=false;
+      try { const raw:any=await e2eGet("/api/v1/images/"); const candidates=[raw,raw?.data,raw?.results,raw?.images,raw?.items,raw?.data?.results,raw?.data?.images,raw?.data?.items]; plans=candidates.find((v:any)=>Array.isArray(v))||[]; apiOk=plans.length>0; } catch(e) { checks.push({id:"provider_api",status:"failed",message:String(e instanceof Error?e.message:e).slice(0,300)}); }
+      if(!checks.some(x=>x.id==="provider_api")) add("provider_api",apiOk,apiOk?`E2E API responded with ${plans.length} OS/plan entries.`:"E2E API returned no usable OS/plan entries.");
+      add("region",Boolean(c.location),`Configured region: ${c.location||"missing"}.`);
+      const maxNodes=Number(Deno.env.get("E2E_MAX_NODES")||1);
+      const {count:activeNodes,error:capacityError}=await admin.from("lab_workspaces").select("id",{count:"exact",head:true}).not("provider_instance_id","is",null).neq("provider_status","deleted");
+      add("capacity_policy",!capacityError&&Number.isFinite(maxNodes)&&maxNodes>=1&&(activeNodes||0)<maxNodes,capacityError?`Unable to verify active cloud capacity: ${capacityError.message}`:`Active cloud nodes: ${activeNodes||0}; configured maximum: ${maxNodes}.`);
+      const budget=Number(Deno.env.get("E2E_MONTHLY_BUDGET_INR")||0);
+      const estimate=Number(Deno.env.get("E2E_ESTIMATED_MONTHLY_COST_INR")||0);
+      add("budget_policy",Number.isFinite(budget)&&budget>0&&Number.isFinite(estimate)&&estimate>0&&estimate<=budget,`Monthly budget ₹${budget||"not configured"}; estimated monthly cost ₹${estimate||"not configured"}. Configure E2E_MONTHLY_BUDGET_INR and E2E_ESTIMATED_MONTHLY_COST_INR before provisioning.`);
+      const status=checks.every(x=>x.status==="passed")?"passed":"failed";
+      const {data,error}=await admin.from("infrastructure_preflight_runs").insert({scope:"pre_provision",deployment_type:"shared",status,checks,summary:{project_id:c.projectId,region:c.location,os_plan_count:plans.length,write_enabled:Deno.env.get("E2E_WRITE_ENABLED")==="true",read_only:true},executed_by:user.id}).select("id,status,created_at").single();
+      if(error) throw new Error(`Unable to save provider preflight result: ${error.message}`);
+      return json({success:true,record:data,checks,message:status==="passed"?"E2E pre-provision checks passed. Host pre-installation checks are still required.":"E2E pre-provision checks failed. VPS provisioning must remain blocked."});
+    }
     const e2eRequest = async (method: string, path: string, payload?: unknown) => {
       const c=e2eConfig();
       if(!e2eReady(c)) throw new Error("Cloud connection credentials are incomplete. Configure the server-side connection secrets.");
@@ -252,6 +232,14 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         const {data:deployment,error:deploymentError}=await admin.from("lab_deployments").select("id,status,deployment_type,course_name").eq("id",workspace.deployment_id).maybeSingle();
         if(deploymentError||!deployment||deployment.deployment_type!=="internal"||deployment.status!=="approved") return json({success:false,error:"Your lab assignment is awaiting administrator approval."},409);
         if(!e2eWriteAllowed()) return json({success:false,error:"Your lab is approved, but automatic workspace creation is not enabled yet. Please contact your trainer."},503);
+        const providerFresh=new Date(Date.now()-30*60*1000).toISOString();
+        const hostFresh=new Date(Date.now()-24*60*60*1000).toISOString();
+        const [{data:providerPreflight,error:providerPreflightError},{data:hostPreflight,error:hostPreflightError}]=await Promise.all([
+          admin.from("infrastructure_preflight_runs").select("id").eq("scope","pre_provision").eq("status","passed").gte("created_at",providerFresh).order("created_at",{ascending:false}).limit(1).maybeSingle(),
+          admin.from("infrastructure_preflight_runs").select("id").eq("scope","host").eq("status","passed").gte("created_at",hostFresh).order("created_at",{ascending:false}).limit(1).maybeSingle()
+        ]);
+        if(providerPreflightError||hostPreflightError) return json({success:false,error:"Infrastructure preflight history is unavailable. Administrator action is required."},503);
+        if(!providerPreflight||!hostPreflight) return json({success:false,error:"Lab launch is temporarily blocked until the E2E pre-provision checks and VPS host pre-installation checks have both passed."},503);
         const terminalOrigin=(Deno.env.get("NEXTGEN_TERMINAL_GATEWAY_ORIGIN")||"").replace(/\/$/,"");
         const terminalSecret=Deno.env.get("NEXTGEN_TERMINAL_GATEWAY_SECRET")||"";
         if(!terminalOrigin||terminalSecret.length<32) return json({success:false,error:"NextGen secure terminal access is not configured yet. Please contact your trainer."},503);
@@ -390,6 +378,14 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     if(action==="e2e_create_workspace_node") {
       stage="e2e_create_workspace_node";
       if(!e2eWriteAllowed()) return json({success:false,error:"Cloud provisioning is disabled. Validate the connection and enable authorized write access in server settings."},409);
+      const cutoffProvider=new Date(Date.now()-30*60*1000).toISOString();
+      const cutoffHost=new Date(Date.now()-24*60*60*1000).toISOString();
+      const [{data:providerRun,error:providerRunError},{data:hostRun,error:hostRunError}]=await Promise.all([
+        admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","pre_provision").eq("status","passed").gte("created_at",cutoffProvider).order("created_at",{ascending:false}).limit(1).maybeSingle(),
+        admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","host").eq("status","passed").gte("created_at",cutoffHost).order("created_at",{ascending:false}).limit(1).maybeSingle()
+      ]);
+      if(providerRunError||hostRunError) throw new Error("Infrastructure preflight history is unavailable. Apply migration 20261130_infrastructure_preflight_v319.sql before provisioning.");
+      if(!providerRun||!hostRun) return json({success:false,error:"Provisioning blocked: run a passing E2E pre-provision check within 30 minutes and submit a passing VPS host pre-installation report within 24 hours."},409);
       const workspaceId=String(body.workspace_id||"").trim();
       const workspace=await getInternalWorkspace(workspaceId);
       if(workspace.provider_instance_id) return json({success:false,error:"This workspace already has a cloud instance. Refresh its status instead of creating a duplicate."},409);
@@ -614,13 +610,6 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(updateError) throw updateError;
       return json({success:true,workspace:updated,message:nextStatus==="ready"?"Workspace marked ready. The student can now launch the verified HTTPS URL.":`Workspace status updated to ${nextStatus}.`});
     }
-    if(action==="retry_approval_email") {
-      const id=String(body.deployment_id||"").trim();
-      if(!/^[0-9a-f-]{36}$/i.test(id)) return json({success:false,error:"Enter a valid deployment ID."},400);
-      const result=await sendApprovalNotifications(id,true);
-      return json({success:result.failed===0&&!result.not_configured,approval_email:result,
-        message:result.not_configured?"Configure Resend secrets before retrying approval emails.":`Approval email retry completed: ${result.sent} sent, ${result.skipped||0} already sent (skipped), ${result.failed} failed.`},result.not_configured?503:200);
-    }
     if(action==="approve"||action==="reject"||action==="reopen") {
       const id=String(body.deployment_id||"").trim();
       if(!/^[0-9a-f-]{36}$/i.test(id)) return json({success:false,error:"Enter a valid deployment ID."},400);
@@ -653,10 +642,8 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const allocationNote=approvalResult.allocation_complete===false
         ? ` Only ${allocated} of ${approvalResult.requested_students} requested learner workspaces were eligible; review enrolments and assignments.`
         : "";
-      const emailResult=await sendApprovalNotifications(id);
-      const emailNote=emailResult.not_configured?" Approval email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.":emailResult.failed?` Approval email sent to ${emailResult.sent} learner(s); ${emailResult.failed} failed and can be retried.`:emailResult.sent?` Approval email sent to ${emailResult.sent} learner(s).`:emailResult.skipped?` Approval email was already sent to ${emailResult.skipped} learner(s); no duplicate email was sent.`:" Approval email was not required for this deployment.";
-      return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,approval_email:emailResult,
-        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote}${emailNote} VPS provisioning remains disabled.`});
+      return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,
+        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote} VPS provisioning remains controlled by the E2E write safety switch.`});
     }
     if(action==="estimate") {
       const students=Number(body.student_count), days=Number(body.duration_days);
