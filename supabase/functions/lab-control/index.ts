@@ -1,9 +1,9 @@
-// NextGen Lab Control — Website v313 (verified deployment request persistence and diagnostics)
+// NextGen Lab Control — v313 recovery patch based on the supplied v312 website archive.
 // Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. Never expose these to the browser.
 // E2E read/write actions are server-side gated by E2E_WRITE_ENABLED.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-const cors: Record<string, string> = {
+const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -39,9 +39,24 @@ Deno.serve(async (req) => {
     }
     const action=String(body.action||"");
     stage = "role_check";
-    const {data:profile,error:profileError}=await admin.from("profiles").select("role").eq("id",user.id).maybeSingle();
+    const {data:profile,error:profileError}=await admin.from("profiles").select("role,status").eq("id",user.id).maybeSingle();
     if(profileError) throw new Error(`Account role lookup failed: ${profileError.message}`);
     if(profile?.role!=="admin" && action!=="student_launch") return json({success:false,error:"Administrator access required."},403);
+    if(profile?.role==="admin" && profile.status!=="active") return json({success:false,error:"This administrator account is inactive."},403);
+
+    // Supabase Auth getUser() above validates the access token. Read its signed AAL
+    // claim and require aal2 for administrative mutations; never trust a client body flag.
+    const adminWriteActions=new Set(["request","approve","reject","reopen","extend","delete","destroy","workspace_update","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node"]);
+    if(profile?.role==="admin" && adminWriteActions.has(action)) {
+      try {
+        const payloadPart=token.split(".")[1];
+        const normalized=payloadPart.replace(/-/g,"+").replace(/_/g,"/");
+        const claims=JSON.parse(atob(normalized.padEnd(Math.ceil(normalized.length/4)*4,"=")));
+        if(claims.aal!=="aal2") return json({success:false,error:"Administrator MFA verification is required. Complete the MFA challenge and retry."},403);
+      } catch {
+        return json({success:false,error:"Unable to verify administrator MFA assurance. Sign in again and complete MFA verification."},403);
+      }
+    }
 
     // Admin deployment listing uses the service-role client after the admin role check.
     // This avoids an empty approval queue when browser-side RLS policies are incomplete.
@@ -122,7 +137,7 @@ Deno.serve(async (req) => {
       const {data:workspace,error}=await admin.from("lab_workspaces")
         .select("id,status,deployment_id,student_id,provider_instance_id,provider_status")
         .eq("id",workspaceId).single();
-      if(error||!workspace) throw new Error("Internal student workspace was not found. Apply the v311 database migration first.");
+      if(error||!workspace) throw new Error("Internal student workspace was not found. Apply the v313 lab recovery migration first.");
       const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
         .select("id,deployment_type,status").eq("id",workspace.deployment_id).single();
       if(deploymentError||!deployment||deployment.deployment_type!=="internal") throw new Error("Only NextGen internal learner workspaces can use automated cloud provisioning.");
@@ -229,7 +244,7 @@ Deno.serve(async (req) => {
       const ticketId=crypto.randomUUID();
       const expiresAt=new Date(Date.now()+60000).toISOString();
       const {error:ticketError}=await admin.from("lab_terminal_tickets").insert({id:ticketId,workspace_id:workspace.id,student_id:user.id,expires_at:expiresAt});
-      if(ticketError) throw new Error("Unable to create a secure one-time launch ticket. Apply the v332 terminal migration and retry.");
+      if(ticketError) throw new Error("Unable to create a secure one-time launch ticket. Apply the v313 lab recovery migration and retry.");
       const b64url=(bytes:Uint8Array)=>btoa(String.fromCharCode(...bytes)).replace(/=/g,"").replace(/\\+/g,"-").replace(/\\//g,"_");
       const header=b64url(new TextEncoder().encode(JSON.stringify({alg:"HS256",typ:"JWT"})));
       const now=Math.floor(Date.now()/1000);
@@ -496,21 +511,13 @@ Deno.serve(async (req) => {
     }
     if(action==="extend") {
       const deploymentId=String(body.deployment_id||""),days=Number(body.days);
-      if(!deploymentId||!Number.isInteger(days)||days<1||days>365) return json({success:false,error:"Deployment ID and extension between 1 and 365 days are required."},400);
-      const {data:deployment,error:loadError}=await admin.from("lab_deployments").select("id,expires_at,duration_days").eq("id",deploymentId).single();
-      if(loadError||!deployment) return json({success:false,error:"Deployment not found."},404);
-      const newDuration=Number(deployment.duration_days)+days;
-      if(newDuration>730) return json({success:false,error:"Total deployment duration cannot exceed 730 days."},400);
-      const oldExpiry=deployment.expires_at?new Date(deployment.expires_at):new Date();
-      const base=oldExpiry.getTime()>Date.now()?oldExpiry:new Date();
-      const expiry=new Date(base.getTime()+days*86400000).toISOString();
-      const {error:updateDeploymentError}=await admin.from("lab_deployments").update({duration_days:newDuration,expires_at:expiry,updated_at:new Date().toISOString()}).eq("id",deploymentId);
-      if(updateDeploymentError) throw updateDeploymentError;
-      const {error:updateWorkspacesError}=await admin.from("lab_workspaces").update({expires_at:expiry,updated_at:new Date().toISOString()}).eq("deployment_id",deploymentId).in("status",["queued","provisioning","ready"]);
-      if(updateWorkspacesError) throw updateWorkspacesError;
-      const {error:auditError}=await admin.from("lab_extension_requests").insert({deployment_id:deploymentId,requested_by:user.id,approved_by:user.id,requested_days:days,approved_days:days,status:"approved",requested_at:new Date().toISOString(),approved_at:new Date().toISOString(),expires_at:expiry,notes:"Admin-approved deployment extension"});
-      if(auditError) throw auditError;
-      return json({success:true,message:`Lab access extended by ${days} days for the deployment and its active workspaces.`});
+      if(!/^[0-9a-f-]{36}$/i.test(deploymentId)||!Number.isInteger(days)||days<1||days>365)
+        return json({success:false,error:"Deployment ID and extension between 1 and 365 days are required."},400);
+      const {data:extensionResult,error:extensionError}=await admin.rpc("lab_extend_deployment_atomic",{
+        p_deployment_id:deploymentId,p_admin_id:user.id,p_days:days
+      });
+      if(extensionError) throw new Error(`Extension was not committed: ${extensionError.message}`);
+      return json({success:true,expires_at:extensionResult?.expires_at,message:`Lab access extended by ${days} days. Deployment, active workspaces and audit history were updated together.`});
     }
     if(action==="workspace_update") {
       const workspaceId=String(body.workspace_id||"");
@@ -566,38 +573,17 @@ Deno.serve(async (req) => {
         if(error) throw error;
         return json({success:true,deployment:rejected,message:"Deployment rejected with a recorded review reason. No infrastructure was provisioned."});
       }
-      const {data:approved,error}=await admin.from("lab_deployments").update({status:"approved",rejection_reason:null,reviewed_by:user.id,reviewed_at:now,updated_at:now}).eq("id",id).select("id,status").single();
-      if(error) throw error;
-      // Queue workspaces for active enrolments. The student assignment launch path can
-      // also create a missing workspace for a verified active lab_assignments record.
-      const startAt=deployment.starts_at?new Date(deployment.starts_at):new Date();
-      const durationDays=Number(deployment.duration_days);
-      if(!Number.isFinite(durationDays)||durationDays<1) throw new Error("Deployment duration is invalid; approval was saved but workspace allocation could not proceed.");
-      const expiresAt=new Date(startAt.getTime()+durationDays*86400000).toISOString();
-      const {data:enrollments,error:enrollError}=await admin.from("enrollments").select("student_id,enrolled_at").eq("course_id",deployment.course_id).eq("status","active").order("enrolled_at",{ascending:true}).limit(Number(deployment.student_count)||0);
-      if(enrollError) throw enrollError;
-      // Include learners with an explicitly assigned cloud lab even when their
-      // enrolment is not represented in the legacy enrollments table.
-      const {data:assignments,error:assignmentError}=await admin.from("lab_assignments")
-        .select("student_id,lab_type,platform,status,expires_at").eq("course_id",deployment.course_id).in("status",["assigned","active"]);
-      if(assignmentError) throw assignmentError;
-      const workspaceRows=new Map<string,any>();
-      for(const learner of (enrollments||[]).filter(x=>x.student_id)){
-        workspaceRows.set(String(learner.student_id),{deployment_id:id,student_id:learner.student_id,access_type:"internal",workspace_persistence:"persistent",expires_at:expiresAt,status:"queued"});
-      }
-      for(const assignment of (assignments||[])){
-        const type=String(assignment.lab_type||"").toLowerCase();
-        const platform=String(assignment.platform||"").toLowerCase();
-        const isCloud=["cloud","cloud_vps","aws"].includes(type)||platform==="cloud_vps";
-        if(!assignment.student_id||!isCloud) continue;
-        const key=String(assignment.student_id);
-        workspaceRows.set(key,{deployment_id:id,student_id:assignment.student_id,access_type:"internal",workspace_persistence:"persistent",expires_at:assignment.expires_at||expiresAt,status:"queued"});
-      }
-      const rows=[...workspaceRows.values()];
-      let allocated=0;
-      if(rows.length){const {data:inserted,error:insertError}=await admin.from("lab_workspaces").upsert(rows,{onConflict:"deployment_id,student_id"}).select("id");if(insertError) throw insertError;allocated=inserted?.length||0;}
-      return json({success:true,deployment:approved,workspaces_allocated:allocated,provider_provisioning:false,
-        message:`Deployment approved. ${allocated} learner workspace record(s) queued. VPS provisioning remains controlled by the E2E write safety switch.`});
+      const {data:approvalResult,error:approvalError}=await admin.rpc("lab_approve_deployment_atomic",{
+        p_deployment_id:id,p_admin_id:user.id
+      });
+      if(approvalError) throw new Error(`Approval was not committed: ${approvalError.message}`);
+      if(!approvalResult?.success) return json({success:false,error:approvalResult?.error||"Approval could not be completed."},409);
+      const allocated=Number(approvalResult.workspaces_allocated||0);
+      const allocationNote=approvalResult.allocation_complete===false
+        ? ` Only ${allocated} of ${approvalResult.requested_students} requested learner workspaces were eligible; review enrolments and assignments.`
+        : "";
+      return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,
+        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote} VPS provisioning remains controlled by the E2E write safety switch.`});
     }
     if(action==="estimate") {
       const students=Number(body.student_count), days=Number(body.duration_days);
@@ -613,7 +599,6 @@ Deno.serve(async (req) => {
       return json({success:true,estimate:{currency:profile.currency,total:Number(total.toFixed(2)),per_student:Number((total/students).toFixed(2)),students,days,workers,assumptions:"Uses admin-configured daily VPS, worker, storage and backup rates. Excludes taxes and unconfigured provider charges."}});
     }
     if(action==="request") {
-      stage="deployment_request_validation";
       if(body.deployment_type!=="internal") return json({success:false,error:"External Labs is an independent service and cannot be created through NextGen Lab Management."},409);
       const external=false;
       const {data:course,error:courseError}=await admin.from("courses").select("id,name,slug").eq("id",body.course_id).single();
@@ -621,7 +606,7 @@ Deno.serve(async (req) => {
       // Resolve the actual lab template identifier. Course slugs (for example "genai")
       // are not interchangeable with lab template IDs (for example "genai-llm-practitioner").
       const {data:labTemplate,error:templateError}=await admin.from("lab_course_templates")
-        .select("id,course_name,lab_category,level").eq("course_name",course.name).maybeSingle();
+        .select("id,course_id,course_name,lab_category,level").eq("course_id",course.id).maybeSingle();
       if(templateError) throw new Error(`Unable to resolve the lab template for ${course.name}: ${templateError.message}`);
       if(!labTemplate) return json({success:false,error:`No lab template is configured for ${course.name}. Configure its course-mapped template before requesting a deployment.`},409);
       const studentCount=Number(body.student_count);
@@ -647,7 +632,6 @@ Deno.serve(async (req) => {
       if(!Number.isInteger(duration)||duration<1||duration>365) return json({success:false,error:"Total lab duration must be between 1 and 365 days."},400);
       const startAt=body.starts_at?new Date(String(body.starts_at)):new Date();
       if(Number.isNaN(startAt.getTime())) return json({success:false,error:"Invalid lab start date."},400);
-      stage="deployment_request_insert";
       const {data,error}=await admin.from("lab_deployments").insert({
         deployment_type:body.deployment_type,partner_name:external?String(body.partner_name).trim():null,
         external_user_emails:emails,access_model:accessModel,starts_at:startAt.toISOString(),
@@ -656,18 +640,7 @@ Deno.serve(async (req) => {
         duration_days:duration,status:external?"quoted":"requested",estimate,created_by:user.id,
         expires_at:new Date(startAt.getTime()+duration*86400000).toISOString()
       }).select("id,status").single();
-      if(error) throw new Error(`Lab deployment insert failed: ${error.message}`);
-      if(!data?.id) throw new Error("Lab deployment insert returned no record ID.");
-      stage="deployment_request_verify";
-      const {data:verified,error:verifyError}=await admin.from("lab_deployments")
-        .select("id,status,course_id,course_name,template_key,created_at")
-        .eq("id",data.id).maybeSingle();
-      if(verifyError) throw new Error(`Deployment was inserted but could not be verified: ${verifyError.message}`);
-      if(!verified) throw new Error("Deployment insert returned an ID, but the record could not be read back.");
-      console.info("lab deployment request persisted",JSON.stringify({
-        request_id:requestId,deployment_id:verified.id,course_id:verified.course_id,
-        status:verified.status,stage:"deployment_request_verified"
-      }));
+      if(error) throw error;
 
       // Notify the configured admin mailbox that a new internal lab deployment needs approval.
       // Email failure never rolls back the request: the request remains visible in Admin Dashboard.
@@ -689,9 +662,7 @@ Deno.serve(async (req) => {
         }
       }
       const notificationMessage=notificationStatus==="sent"?" Admin notification email sent.":notificationStatus==="failed"?" Admin notification email failed; the request remains available in the dashboard.":" Configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL to enable admin email notifications.";
-      return json({success:true,action:"request",stage:"deployment_request_verified",request_id:requestId,
-        deployment:verified,notification_status:notificationStatus,
-        message:`Internal lab request ${verified.id} saved and verified for admin approval. No VPS has been rented or provisioned.`+notificationMessage});
+      return json({success:true,deployment:data,notification_status:notificationStatus,message:"Internal lab request saved for admin approval. No VPS has been rented or provisioned."+notificationMessage});
     }
     if(["provision","extend","destroy"].includes(action))
       return json({success:false,error:"VPS lifecycle adapter is not installed. No infrastructure was changed. Configure and validate the provider adapter before enabling this action."},503);
