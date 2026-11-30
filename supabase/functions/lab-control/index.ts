@@ -1,4 +1,4 @@
-// NextGen Lab Control — v313 recovery patch based on the supplied v312 website archive.
+// NextGen Lab Control — v315 approval email notification patch based on v314 E2E baseline.
 // Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. Never expose these to the browser.
 // E2E read/write actions are server-side gated by E2E_WRITE_ENABLED.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","extend","delete","destroy","workspace_update","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -88,6 +88,52 @@ Deno.serve(async (req) => {
       }
       return json({success:true,deployments,workspace_counts:workspaceCounts,total:deployments.length,source:"admin_service_role"});
     }
+
+    // Send one approval notification per allocated student workspace. Email failure never
+    // rolls back an already-committed approval. Delivery attempts are recorded server-side.
+    const sendApprovalNotifications = async (deploymentId: string) => {
+      const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
+        .select("id,course_name,student_count,status,expires_at").eq("id",deploymentId).single();
+      if(deploymentError||!deployment) throw new Error("Approved deployment could not be loaded for email notification.");
+      if(deployment.status!=="approved") throw new Error("Approval emails can only be sent for approved deployments.");
+      const {data:workspaces,error:workspaceError}=await admin.from("lab_workspaces")
+        .select("id,student_id,status,expires_at").eq("deployment_id",deploymentId);
+      if(workspaceError) throw new Error(`Unable to load approved student workspaces: ${workspaceError.message}`);
+      const resendKey=Deno.env.get("RESEND_API_KEY")||"";
+      const from=Deno.env.get("LAB_NOTIFICATION_FROM_EMAIL")||Deno.env.get("CERTIFICATE_FROM_EMAIL")||"";
+      if(!resendKey||!from) return {sent:0,failed:(workspaces||[]).length,not_configured:true};
+      const esc=(value:unknown)=>String(value??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+      const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\/$/,"");
+      let sent=0,failed=0;
+      for(const workspace of workspaces||[]) {
+        const {data:existing}=await admin.from("lab_notification_events").select("id,status")
+          .eq("deployment_id",deploymentId).eq("workspace_id",workspace.id).eq("event_type","student_approval").maybeSingle();
+        if(existing?.status==="sent"){sent++;continue;}
+        const {data:userResult,error:userError}=await admin.auth.admin.getUserById(workspace.student_id);
+        const email=userResult?.user?.email?.trim().toLowerCase()||"";
+        const eventPayload={deployment_id:deploymentId,workspace_id:workspace.id,student_id:workspace.student_id,
+          recipient_email:email||null,event_type:"student_approval",status:"pending",error_message:null,updated_at:new Date().toISOString()};
+        const {data:event,error:eventError}=await admin.from("lab_notification_events")
+          .upsert(eventPayload,{onConflict:"deployment_id,workspace_id,event_type"}).select("id,attempts").single();
+        if(eventError){console.error("approval email event could not be recorded",JSON.stringify({deployment_id:deploymentId,workspace_id:workspace.id}));failed++;continue;}
+        if(userError||!email){
+          await admin.from("lab_notification_events").update({status:"failed",attempts:Number(event.attempts||0)+1,error_message:"Student email address is unavailable in Supabase Auth.",updated_at:new Date().toISOString()}).eq("id",event.id);
+          failed++;continue;
+        }
+        const html=`<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#17243b"><h2>Your NextGen Cloud Lab is approved</h2><p>Your lab request has been approved by the NextGen team.</p><table style="border-collapse:collapse;width:100%"><tr><td style="padding:8px;border-bottom:1px solid #ddd">Course</td><td style="padding:8px;border-bottom:1px solid #ddd"><strong>${esc(deployment.course_name)}</strong></td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Workspace status</td><td style="padding:8px;border-bottom:1px solid #ddd">${esc(workspace.status)}</td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Deployment ID</td><td style="padding:8px;border-bottom:1px solid #ddd">${esc(deployment.id)}</td></tr></table><p>Your workspace is currently queued for setup. <strong>No VPS has been provisioned yet</strong>; we will share access details when the environment is ready.</p><p>Visit the <a href="${esc(site)}/student-portal/">NextGen Student Portal</a> for updates.</p></div>`;
+        try{
+          const response=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json","Idempotency-Key":`lab-approval-${deploymentId}-${workspace.id}`},body:JSON.stringify({from,to:[email],subject:`Your NextGen Cloud Lab is Approved – ${deployment.course_name}`,html}),signal:AbortSignal.timeout(12000)});
+          const responseBody=await response.json().catch(()=>({}));
+          if(!response.ok) throw new Error(`Resend returned HTTP ${response.status}`);
+          await admin.from("lab_notification_events").update({status:"sent",resend_id:responseBody.id||null,sent_at:new Date().toISOString(),attempts:Number(event.attempts||0)+1,error_message:null,updated_at:new Date().toISOString()}).eq("id",event.id);
+          sent++;
+        }catch(mailError){
+          await admin.from("lab_notification_events").update({status:"failed",attempts:Number(event.attempts||0)+1,error_message:mailError instanceof Error?mailError.message:"Email delivery failed",updated_at:new Date().toISOString()}).eq("id",event.id);
+          console.error("student approval email failed",JSON.stringify({deployment_id:deploymentId,workspace_id:workspace.id}));failed++;
+        }
+      }
+      return {sent,failed,not_configured:false};
+    };
 
     // E2E Networks read-only API integration. This allowlist contains GET calls only.
     stage = "action_dispatch";
@@ -552,6 +598,13 @@ Deno.serve(async (req) => {
       if(updateError) throw updateError;
       return json({success:true,workspace:updated,message:nextStatus==="ready"?"Workspace marked ready. The student can now launch the verified HTTPS URL.":`Workspace status updated to ${nextStatus}.`});
     }
+    if(action==="retry_approval_email") {
+      const id=String(body.deployment_id||"").trim();
+      if(!/^[0-9a-f-]{36}$/i.test(id)) return json({success:false,error:"Enter a valid deployment ID."},400);
+      const result=await sendApprovalNotifications(id);
+      return json({success:result.failed===0&&!result.not_configured,approval_email:result,
+        message:result.not_configured?"Configure Resend secrets before retrying approval emails.":`Approval email retry completed: ${result.sent} sent, ${result.failed} failed.`},result.not_configured?503:200);
+    }
     if(action==="approve"||action==="reject"||action==="reopen") {
       const id=String(body.deployment_id||"").trim();
       if(!/^[0-9a-f-]{36}$/i.test(id)) return json({success:false,error:"Enter a valid deployment ID."},400);
@@ -584,8 +637,10 @@ Deno.serve(async (req) => {
       const allocationNote=approvalResult.allocation_complete===false
         ? ` Only ${allocated} of ${approvalResult.requested_students} requested learner workspaces were eligible; review enrolments and assignments.`
         : "";
-      return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,
-        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote} VPS provisioning remains controlled by the E2E write safety switch.`});
+      const emailResult=await sendApprovalNotifications(id);
+      const emailNote=emailResult.not_configured?" Approval email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.":emailResult.failed?` Approval email sent to ${emailResult.sent} learner(s); ${emailResult.failed} failed and can be retried.`:` Approval email sent to ${emailResult.sent} learner(s).`;
+      return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,approval_email:emailResult,
+        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote}${emailNote} VPS provisioning remains disabled.`});
     }
     if(action==="estimate") {
       const students=Number(body.student_count), days=Number(body.duration_days);
