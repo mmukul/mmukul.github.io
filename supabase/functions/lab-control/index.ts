@@ -213,7 +213,8 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       add("capacity_policy",!capacityError&&Number.isFinite(maxNodes)&&maxNodes>=1&&(activeNodes||0)<maxNodes,capacityError?`Unable to verify active cloud capacity: ${capacityError.message}`:`Active cloud nodes: ${activeNodes||0}; configured maximum: ${maxNodes}.`);
       const budget=Number(Deno.env.get("E2E_MONTHLY_BUDGET_INR")||0);
       const estimate=Number(Deno.env.get("E2E_ESTIMATED_MONTHLY_COST_INR")||0);
-      add("budget_policy",Number.isFinite(budget)&&budget>0&&Number.isFinite(estimate)&&estimate>0&&estimate<=budget,`Monthly budget ₹${budget||"not configured"}; estimated monthly cost ₹${estimate||"not configured"}. Configure E2E_MONTHLY_BUDGET_INR and E2E_ESTIMATED_MONTHLY_COST_INR before provisioning.`);
+      const budgetOk=Number.isFinite(budget)&&budget>0&&Number.isFinite(estimate)&&estimate>0&&estimate<=budget;
+      add("budget_policy",budgetOk,budgetOk?`Budget check passed: monthly budget ₹${budget}; estimated monthly cost ₹${estimate}.`:`Monthly budget ₹${budget||"not configured"}; estimated monthly cost ₹${estimate||"not configured"}. Set a valid budget and ensure the estimate does not exceed it.`);
       const status=checks.every(x=>x.status==="passed")?"passed":"failed";
       const {data,error}=await admin.from("infrastructure_preflight_runs").insert({scope:"pre_provision",deployment_type:"shared",status,checks,summary:{project_id:c.projectId,region:c.location,os_plan_count:plans.length,write_enabled:Deno.env.get("E2E_WRITE_ENABLED")==="true",read_only:true},executed_by:user.id}).select("id,status,created_at").single();
       if(error) throw new Error(`Unable to save provider preflight result: ${error.message}`);
