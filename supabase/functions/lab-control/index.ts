@@ -157,8 +157,10 @@ Deno.serve(async (req) => {
           .eq("id",assignmentId).eq("student_id",user.id).maybeSingle();
         if(assignmentError) throw new Error(`Unable to validate your lab assignment: ${assignmentError.message}`);
         if(!assignment || !["assigned","active"].includes(String(assignment.status||"").toLowerCase())) return json({success:false,error:"This lab assignment is not active on your account."},404);
-        if(!["cloud","cloud_vps","aws"].includes(String(assignment.lab_type||"").toLowerCase()) && String(assignment.platform||"").toLowerCase()!=="cloud_vps") return json({success:false,error:"This assignment is not a NextGen cloud lab."},400);
-        if(assignment.expires_at && new Date(assignment.expires_at).getTime()<=Date.now()) return json({success:false,error:"This NextGen Cloud Lab assignment has expired. Please contact your trainer."},410);
+        const assignmentLabType=String(assignment.lab_type||"").trim().toLowerCase();
+        const assignmentPlatform=String(assignment.platform||"").trim().toLowerCase();
+        if(!["e2e","cloud","cloud_vps"].includes(assignmentLabType) || assignmentPlatform!=="cloud_vps") return json({success:false,error:"This assignment is not a valid E2E Networks cloud lab."},400);
+        if(assignment.expires_at && new Date(assignment.expires_at).getTime()<=Date.now()) return json({success:false,error:"This NextGen E2E Cloud Lab assignment has expired. Please contact your trainer."},410);
         if(!assignment.course_id) return json({success:false,error:"Your cloud assignment is missing its course mapping. Please ask your trainer to correct the assignment."},409);
         const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
           .select("id").eq("course_id",assignment.course_id).eq("deployment_type","internal").eq("status","approved")
@@ -182,7 +184,7 @@ Deno.serve(async (req) => {
       const {data:workspace,error:workspaceError}=await admin.from("lab_workspaces")
         .select("id,student_id,status,workspace_url,deployment_id,provider_instance_id,provider_public_ip,expires_at").eq("id",workspaceId).maybeSingle();
       if(workspaceError||!workspace||workspace.student_id!==user.id) return json({success:false,error:"This workspace is not assigned to your account."},404);
-      if(workspace.expires_at&&new Date(workspace.expires_at).getTime()<=Date.now()) return json({success:false,error:"This NextGen Cloud Lab assignment has expired. Please contact your trainer."},410);
+      if(workspace.expires_at&&new Date(workspace.expires_at).getTime()<=Date.now()) return json({success:false,error:"This NextGen E2E Cloud Lab assignment has expired. Please contact your trainer."},410);
       if(workspace.status==="queued"&&!workspace.provider_instance_id){
         stage="student_auto_provision";
         const {data:deployment,error:deploymentError}=await admin.from("lab_deployments").select("id,status,deployment_type,course_name").eq("id",workspace.deployment_id).maybeSingle();
