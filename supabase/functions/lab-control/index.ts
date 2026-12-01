@@ -518,23 +518,18 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(quoteCurrency!=="INR"||!(/hour|hr|day|month/.test(quoteUnit))) return json({success:false,error:"Provisioning blocked: the live E2E catalogue entry does not provide a verified INR price and supported billing unit. A manual estimate cannot replace this quote."},409);
       const providerPriceToken=typeof providerPrice==="string"?providerPrice:JSON.stringify(providerPrice);
       if(String(body.confirmed_price??"")!==providerPriceToken) return json({success:false,error:"The confirmed price does not match the latest provider catalogue response. Reload plans and confirm the current price again."},409);
-      // TEMPORARY v353 policy: free E2E credits only. Fail closed unless the balance
-      // was verified server-side in the provider console and recorded as short-lived secrets.
-      if((Deno.env.get("E2E_FREE_CREDIT_ONLY")||"true").toLowerCase()==="true") {
-        const balance=Number(Deno.env.get("E2E_FREE_CREDIT_BALANCE_INR")||"NaN");
-        const verifiedAt=Date.parse(Deno.env.get("E2E_FREE_CREDIT_VERIFIED_AT")||"");
-        const validUntil=Date.parse(Deno.env.get("E2E_FREE_CREDIT_VALID_UNTIL")||"");
-        if(!Number.isFinite(balance)||balance<=0||!Number.isFinite(verifiedAt)||!Number.isFinite(validUntil)||verifiedAt>Date.now()||validUntil<=Date.now()||Date.now()-verifiedAt>24*60*60*1000)
-          return json({success:false,error:"Temporary free-credit-only mode is active. VPS creation is blocked until the E2E free-credit balance is verified in the provider console and recorded server-side with a verification time and expiry. Manual calculator values are not accepted."},409);
-        const numericPrice=typeof providerPrice==="number"?providerPrice:(typeof providerPrice==="string"?Number(providerPrice.replace(/[^0-9.]/g,"")):Number(providerPrice?.amount??providerPrice?.value??NaN));
-        const unit=quoteUnit;
-        const days=Math.max(1,Math.min(365,Number(body.duration_days||30)));
-        const estimatedCost=/hour|hr/.test(unit)?numericPrice*24*days:/day/.test(unit)?numericPrice*days:/month/.test(unit)?numericPrice*Math.ceil(days/30):NaN;
-        if(!Number.isFinite(estimatedCost)||estimatedCost<=0||estimatedCost>balance)
-          return json({success:false,error:`Temporary free-credit-only mode: verified balance ₹${balance.toFixed(2)} is insufficient or the provider billing unit is unsupported for ${days} days. Estimated provider cost: ${Number.isFinite(estimatedCost)?"₹"+estimatedCost.toFixed(2):"unavailable"}. No paid fallback is permitted.`},409);
-        if(Deno.env.get("E2E_FREE_CREDIT_ONLY_CONFIRMATION")!=="E2E_FREE_CREDIT_ONLY_CONFIRMED")
-          return json({success:false,error:"Temporary free-credit-only mode is not fully enabled. Set the server-side confirmation secret after verifying that E2E automatically applies the account credits to this node's charges."},409);
-      }
+      // Free-credit-only safety gate. The sole operator-configured credit secret is
+      // E2E_FREE_CREDIT_BALANCE_INR. It is a manually maintained snapshot, not a live
+      // provider balance lookup or reservation. This gate always blocks paid fallback.
+      const balance=Number(Deno.env.get("E2E_FREE_CREDIT_BALANCE_INR")||"NaN");
+      if(!Number.isFinite(balance)||balance<=0)
+        return json({success:false,error:"VPS creation blocked: configure a positive E2E_FREE_CREDIT_BALANCE_INR value. No paid fallback is permitted."},409);
+      const numericPrice=typeof providerPrice==="number"?providerPrice:(typeof providerPrice==="string"?Number(providerPrice.replace(/[^0-9.]/g,"")):Number(providerPrice?.amount??providerPrice?.value??NaN));
+      const unit=quoteUnit;
+      const days=Math.max(1,Math.min(365,Number(body.duration_days||30)));
+      const estimatedCost=/hour|hr/.test(unit)?numericPrice*24*days:/day/.test(unit)?numericPrice*days:/month/.test(unit)?numericPrice*days/30:NaN;
+      if(!Number.isFinite(estimatedCost)||estimatedCost<=0||estimatedCost>balance)
+        return json({success:false,error:`Free-credit-only estimate: configured balance ₹${balance.toFixed(2)} is insufficient or billing unit is unsupported for ${days} days. Estimated provider cost: ${Number.isFinite(estimatedCost)?"₹"+estimatedCost.toFixed(2):"unavailable"}. No paid fallback is permitted.`},409);
       const {count:activeCount,error:countError}=await admin.from("lab_workspaces").select("id",{count:"exact",head:true})
         .not("provider_instance_id","is",null).neq("provider_status","deleted");
       if(countError) throw new Error(`Unable to validate the NextGen workspace limit: ${countError.message}`);
