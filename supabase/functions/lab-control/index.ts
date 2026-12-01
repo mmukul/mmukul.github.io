@@ -427,19 +427,23 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const plans=rawPlans.map((p:any)=>{
         const os=p?.os||p?.operating_system||{};
         const specs=p?.specs||p?.configuration||p?.resources||{};
+        const pricing=p?.pricing&&typeof p.pricing==="object"?p.pricing:{};
+        const price=p?.price??p?.monthly_price??p?.price_per_month??p?.hourly_price??p?.price_per_hour??p?.cost??p?.amount??pricing?.monthly??pricing?.monthly_price??pricing?.hourly??pricing?.hourly_price??null;
+        const priceUnit=p?.price_unit??p?.billing_cycle??pricing?.unit??(p?.hourly_price!==undefined||pricing?.hourly_price!==undefined?"hour":p?.monthly_price!==undefined||pricing?.monthly_price!==undefined?"month":null);
         return {
           plan:p?.plan??p?.plan_id??p?.flavour??p?.slug??p?.configuration_id??null,
           image:p?.image??p?.image_id??p?.os_image??p?.image_slug??p?.template_id??null,
           name:p?.name??p?.label??p?.display_name??null,
           os:{name:os?.name??p?.os_name??p?.operating_system_name??null,version:os?.version??p?.os_version??null},
           specs:{vcpu:specs?.vcpu??specs?.cpu??p?.vcpu??null,ram:specs?.ram??specs?.memory??p?.ram??null,disk:specs?.disk??specs?.storage??p?.disk??null},
-          price:p?.price??p?.pricing??null,
+          price,price_unit:priceUnit,
           location:p?.location??p?.region??null
         };
       });
       const responseShape=Array.isArray(data)?"array":(data&&typeof data==="object"?Object.keys(data).join(",")||"object":"empty");
-      console.info("e2e_list_os_plans",JSON.stringify({request_id:requestId,record_count:rawPlans.length,response_shape:responseShape,usable_count:plans.filter((p:any)=>p.plan!==null&&p.image!==null).length}));
-      return json({success:true,read_only:true,plans,response_shape:responseShape,raw_count:rawPlans.length,usable_count:plans.filter((p:any)=>p.plan!==null&&p.image!==null).length});
+      const priceFieldNames=rawPlans.length?Object.keys(rawPlans[0]).filter((k:string)=>/price|cost|amount|billing|pricing/i.test(k)):[];
+      console.info("e2e_list_os_plans",JSON.stringify({request_id:requestId,record_count:rawPlans.length,response_shape:responseShape,usable_count:plans.filter((p:any)=>p.plan!==null&&p.image!==null).length,recognized_price_count:plans.filter((p:any)=>p.price!==null&&p.price!==undefined).length,price_field_names:priceFieldNames}));
+      return json({success:true,read_only:true,plans,response_shape:responseShape,raw_count:rawPlans.length,usable_count:plans.filter((p:any)=>p.plan!==null&&p.image!==null).length,recognized_price_count:plans.filter((p:any)=>p.price!==null&&p.price!==undefined).length,price_field_names:priceFieldNames});
     }
     if(action==="e2e_create_workspace_node") {
       stage="e2e_create_workspace_node";
@@ -466,6 +470,11 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const available:any[]=candidates.find((v:any)=>Array.isArray(v))||[];
       const selected=available.find((p:any)=>(p?.plan??p?.plan_id??p?.flavour??p?.slug??p?.configuration_id)===plan&&(p?.image??p?.image_id??p?.os_image??p?.image_slug??p?.template_id)===image&&String(p?.location??p?.region??c.location).toLowerCase()===c.location.toLowerCase());
       if(!selected) return json({success:false,error:"The selected plan/image is not available in the configured region. Reload plans and select a matching entry."},409);
+      const pricing=selected?.pricing&&typeof selected.pricing==="object"?selected.pricing:{};
+      const providerPrice=selected?.price??selected?.monthly_price??selected?.price_per_month??selected?.hourly_price??selected?.price_per_hour??selected?.cost??selected?.amount??pricing?.monthly??pricing?.monthly_price??pricing?.hourly??pricing?.hourly_price??null;
+      if(providerPrice===null||providerPrice===undefined||String(providerPrice).trim()==="") return json({success:false,error:"Provisioning blocked: the E2E provider catalogue returned no recognized price for this plan. Verify the current provider quote before retrying."},409);
+      const providerPriceToken=typeof providerPrice==="string"?providerPrice:JSON.stringify(providerPrice);
+      if(String(body.confirmed_price??"")!==providerPriceToken) return json({success:false,error:"The confirmed price does not match the latest provider catalogue response. Reload plans and confirm the current price again."},409);
       const {count:activeCount,error:countError}=await admin.from("lab_workspaces").select("id",{count:"exact",head:true})
         .not("provider_instance_id","is",null).neq("provider_status","deleted");
       if(countError) throw new Error(`Unable to validate the NextGen workspace limit: ${countError.message}`);
