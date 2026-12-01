@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_submit_host"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_submit_host","preflight_agent_request","preflight_educates_install_request"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -87,6 +87,17 @@ Deno.serve(async (req) => {
         for(const w of workspaceRows||[]) { const key=String(w.deployment_id); workspaceCounts[key]=(workspaceCounts[key]||0)+1; }
       }
       return json({success:true,deployments,workspace_counts:workspaceCounts,total:deployments.length,source:"admin_service_role"});
+    }
+
+    // Queue a read-only VPS check for the authenticated host agent. The agent polls
+    // lab-host-agent using a server-side shared token; no SSH or provider secrets reach the browser.
+    if(action==="preflight_agent_request"||action==="preflight_educates_install_request") {
+      stage=action;
+      const hostId=String(body.host_id||Deno.env.get("LAB_HOST_ID")||"internal-lab-vps").slice(0,120);
+      const jobType=action==="preflight_educates_install_request"?"educates_install":"preflight";
+      const {data:job,error}=await admin.from("infrastructure_preflight_jobs").insert({host_id:hostId,job_type:jobType,status:"queued",requested_by:user.id,requested_at:new Date().toISOString()}).select("id,status,created_at").single();
+      if(error) throw new Error(`Unable to queue automatic host checks: ${error.message}`);
+      return json({success:true,job,message:jobType==="educates_install"?"Educates installation queued. The VPS agent will rerun mandatory checks and install only if they all pass.":"Host checks queued. The VPS agent will execute them and report results automatically."});
     }
 
     // Infrastructure Preflight v319. All writes use the service-role client after admin + MFA validation.
@@ -205,18 +216,34 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const add=(id:string,ok:boolean,message:string)=>checks.push({id,status:ok?"passed":"failed",message});
       add("credentials",e2eReady(c),e2eReady(c)?"E2E API credentials and project settings are present.":"E2E API credentials or project settings are incomplete.");
       let plans:any[]=[]; let apiOk=false;
-      try { const raw:any=await e2eGet("/api/v1/images/"); const candidates=[raw,raw?.data,raw?.results,raw?.images,raw?.items,raw?.data?.results,raw?.data?.images,raw?.data?.items]; plans=candidates.find((v:any)=>Array.isArray(v))||[]; apiOk=plans.length>0; } catch(e) { checks.push({id:"provider_api",status:"failed",message:String(e instanceof Error?e.message:e).slice(0,300)}); }
-      if(!checks.some(x=>x.id==="provider_api")) add("provider_api",apiOk,apiOk?`E2E API responded with ${plans.length} OS/plan entries.`:"E2E API returned no usable OS/plan entries.");
-      add("region",Boolean(c.location),`Configured region: ${c.location||"missing"}.`);
+      try {
+        const raw:any=await e2eGet("/api/v1/images/");
+        const candidates=[raw,raw?.data,raw?.results,raw?.images,raw?.items,raw?.data?.results,raw?.data?.images,raw?.data?.items];
+        const rawPlans=candidates.find((v:any)=>Array.isArray(v))||[];
+        plans=rawPlans.map((p:any)=>{const pricing=p?.pricing&&typeof p.pricing==="object"?p.pricing:{};return {plan:p?.plan??p?.plan_id??p?.flavour??p?.slug??p?.configuration_id??p?.sku??null,image:p?.image??p?.image_id??p?.os_image??p?.image_slug??p?.template_id??null,name:p?.name??p?.label??p?.display_name??null,price:p?.price??p?.monthly_price??p?.price_per_month??p?.hourly_price??p?.price_per_hour??p?.cost??p?.amount??pricing?.monthly??pricing?.monthly_price??pricing?.hourly??pricing?.hourly_price??null,unit:p?.price_unit??p?.billing_cycle??pricing?.unit??(p?.hourly_price!==undefined||pricing?.hourly_price!==undefined?"hour":p?.monthly_price!==undefined||pricing?.monthly_price!==undefined?"month":null),currency:p?.currency??pricing?.currency??null,region:p?.location??p?.region??null};});
+        apiOk=plans.length>0;
+      } catch(e) { checks.push({id:"provider_api",status:"failed",message:String(e instanceof Error?e.message:e).slice(0,300)}); }
+      if(!checks.some(x=>x.id==="provider_api")) add("provider_api",apiOk,apiOk?`E2E API responded with ${plans.length} current image/plan entries.`:"E2E API returned no usable image/plan entries.");
+      const sku=String(Deno.env.get("E2E_PLAN_SKU")||"").trim();
+      const imageId=String(Deno.env.get("E2E_OS_IMAGE_ID")||"").trim();
+      const selected=plans.find((p:any)=>sku&&String(p.plan||"")===sku&&(!imageId||String(p.image||"")===imageId));
+      add("plan_sku",Boolean(selected),selected?`Configured plan SKU ${sku} and image ${selected.image||imageId||"not specified"} match the current provider catalogue.`:`Configured plan SKU/image not found in the current provider catalogue. Set E2E_PLAN_SKU and E2E_OS_IMAGE_ID to exact catalogue values.`);
+      const planRegionOk=Boolean(c.location)&&(!selected?.region||String(selected.region).toLowerCase()===c.location.toLowerCase());
+      add("region",planRegionOk,`Configured region: ${c.location||"missing"}; provider plan region: ${selected?.region||"API request region"}.`);
+      const price=selected?Number(selected.price):NaN;
+      const unit=String(selected?.unit||"").toLowerCase();
+      const priceValid=Boolean(selected)&&Number.isFinite(price)&&price>0&&["hour","hourly","month","monthly"].includes(unit)&&String(selected.currency||"").toUpperCase()==="INR";
+      const monthlyEstimate=priceValid?price*(["hour","hourly"].includes(unit)?730:1):NaN;
+      add("provider_pricing",priceValid,priceValid?`Current provider catalogue price: ₹${price} per ${unit}; estimated 30-day monthly equivalent: ₹${monthlyEstimate.toFixed(2)}.`:"Selected SKU has no usable current INR price and billing unit in the provider response. Provisioning remains blocked; do not substitute a manual estimate.");
       const maxNodes=Number(Deno.env.get("E2E_MAX_NODES")||1);
       const {count:activeNodes,error:capacityError}=await admin.from("lab_workspaces").select("id",{count:"exact",head:true}).not("provider_instance_id","is",null).neq("provider_status","deleted");
       add("capacity_policy",!capacityError&&Number.isFinite(maxNodes)&&maxNodes>=1&&(activeNodes||0)<maxNodes,capacityError?`Unable to verify active cloud capacity: ${capacityError.message}`:`Active cloud nodes: ${activeNodes||0}; configured maximum: ${maxNodes}.`);
       const budget=Number(Deno.env.get("E2E_MONTHLY_BUDGET_INR")||0);
-      const estimate=Number(Deno.env.get("E2E_ESTIMATED_MONTHLY_COST_INR")||0);
+      const estimate=monthlyEstimate;
       const budgetOk=Number.isFinite(budget)&&budget>0&&Number.isFinite(estimate)&&estimate>0&&estimate<=budget;
-      add("budget_policy",budgetOk,budgetOk?`Budget check passed: monthly budget ₹${budget}; estimated monthly cost ₹${estimate}.`:`Monthly budget ₹${budget||"not configured"}; estimated monthly cost ₹${estimate||"not configured"}. Set a valid budget and ensure the estimate does not exceed it.`);
+      add("budget_policy",budgetOk,budgetOk?`Budget check passed: monthly budget ₹${budget}; current provider catalogue estimate ₹${estimate.toFixed(2)}.`:`Monthly budget ₹${budget||"not configured"}; current provider catalogue monthly estimate ₹${Number.isFinite(estimate)?estimate.toFixed(2):"unavailable"}. Configure a valid budget and ensure the current provider price is within it.`);
       const status=checks.every(x=>x.status==="passed")?"passed":"failed";
-      const {data,error}=await admin.from("infrastructure_preflight_runs").insert({scope:"pre_provision",deployment_type:"shared",status,checks,summary:{project_id:c.projectId,region:c.location,os_plan_count:plans.length,write_enabled:Deno.env.get("E2E_WRITE_ENABLED")==="true",read_only:true},executed_by:user.id}).select("id,status,created_at").single();
+      const {data,error}=await admin.from("infrastructure_preflight_runs").insert({scope:"pre_provision",deployment_type:"shared",status,checks,summary:{project_id:c.projectId,region:c.location,os_plan_count:plans.length,selected_plan_sku:sku||null,selected_image_id:imageId||null,provider_monthly_estimate_inr:Number.isFinite(estimate)?estimate:null,write_enabled:Deno.env.get("E2E_WRITE_ENABLED")==="true",read_only:true},executed_by:user.id}).select("id,status,created_at").single();
       if(error) throw new Error(`Unable to save provider preflight result: ${error.message}`);
       return json({success:true,record:data,checks,message:status==="passed"?"E2E pre-provision checks passed. Host pre-installation checks are still required.":"E2E pre-provision checks failed. VPS provisioning must remain blocked."});
     }
@@ -299,7 +326,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         if(deploymentError||!deployment||deployment.deployment_type!=="internal"||deployment.status!=="approved") return json({success:false,error:"Your lab assignment is awaiting administrator approval."},409);
         if(!e2eWriteAllowed()) return json({success:false,error:"Your lab is approved, but automatic workspace creation is not enabled yet. Please contact your trainer."},503);
         const providerFresh=new Date(Date.now()-30*60*1000).toISOString();
-        const hostFresh=new Date(Date.now()-24*60*60*1000).toISOString();
+        const hostFresh=new Date(Date.now()-30*60*1000).toISOString();
         const [{data:providerPreflight,error:providerPreflightError},{data:hostPreflight,error:hostPreflightError}]=await Promise.all([
           admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","pre_provision").gte("created_at",providerFresh).order("created_at",{ascending:false}).limit(1).maybeSingle(),
           admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","host").gte("created_at",hostFresh).order("created_at",{ascending:false}).limit(1).maybeSingle()
@@ -687,12 +714,12 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(!(allowed[current.status]||[]).includes(nextStatus)) return json({success:false,error:`Cannot change workspace from ${current.status} to ${nextStatus}.`},409);
       let workspaceUrl:string|null=null;
       if(nextStatus==="ready") {
-        const hostCutoff=new Date(Date.now()-24*60*60*1000).toISOString();
+        const hostCutoff=new Date(Date.now()-30*60*1000).toISOString();
         const {data:hostRun,error:hostRunError}=await admin.from("infrastructure_preflight_runs")
           .select("id,status,created_at").eq("scope","host").gte("created_at",hostCutoff)
           .order("created_at",{ascending:false}).limit(1).maybeSingle();
         if(hostRunError) throw new Error("Host pre-installation report history is unavailable. Apply the infrastructure preflight migration and rerun host validation.");
-        if(!hostRun||hostRun.status!=="passed") return json({success:false,error:"Workspace readiness blocked: the latest VPS host pre-installation and security checks (within 24 hours) must pass before enabling student access."},409);
+        if(!hostRun||hostRun.status!=="passed") return json({success:false,error:"Workspace readiness blocked: the latest VPS host pre-installation and security checks (within 30 minutes) must pass before enabling student access."},409);
         const candidate=String(body.workspace_url||"").trim();
         let parsed:URL; try{parsed=new URL(candidate);}catch{return json({success:false,error:"Enter a valid HTTPS workspace URL."},400);}
         if(parsed.protocol!=="https:"||!parsed.hostname||parsed.username||parsed.password) return json({success:false,error:"Workspace URL must be a valid HTTPS URL without embedded credentials."},400);
