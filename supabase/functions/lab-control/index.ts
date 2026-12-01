@@ -1,4 +1,4 @@
-// NextGen Lab Control — v341 syntax-clean deployment source (based on v340).
+// NextGen Lab Control — v313 recovery patch based on the supplied v312 website archive.
 // Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY. Never expose these to the browser.
 // E2E read/write actions are server-side gated by E2E_WRITE_ENABLED.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -363,7 +363,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const expiresAt=new Date(Date.now()+60000).toISOString();
       const {error:ticketError}=await admin.from("lab_terminal_tickets").insert({id:ticketId,workspace_id:workspace.id,student_id:user.id,expires_at:expiresAt});
       if(ticketError) throw new Error("Unable to create a secure one-time launch ticket. Apply the v313 lab recovery migration and retry.");
-      const b64url=(bytes:Uint8Array)=>btoa(String.fromCharCode(...bytes)).replace(/\+/g,"-").replace(/\//g,"_");
+      const b64url=(bytes:Uint8Array)=>btoa(String.fromCharCode(...bytes)).replace(/=/g,"").replace(/\\+/g,"-").replace(/\\//g,"_");
       const header=b64url(new TextEncoder().encode(JSON.stringify({alg:"HS256",typ:"JWT"})));
       const now=Math.floor(Date.now()/1000);
       const payload=b64url(new TextEncoder().encode(JSON.stringify({iss:"nextgen",aud:"nextgen-terminal",sub:user.id,workspace_id:workspace.id,iat:now,exp:now+60,jti:ticketId})));
@@ -472,7 +472,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(!selected) return json({success:false,error:"The selected plan/image is not available in the configured region. Reload plans and select a matching entry."},409);
       const pricing=selected?.pricing&&typeof selected.pricing==="object"?selected.pricing:{};
       const providerPrice=selected?.price??selected?.monthly_price??selected?.price_per_month??selected?.hourly_price??selected?.price_per_hour??selected?.cost??selected?.amount??pricing?.monthly??pricing?.monthly_price??pricing?.hourly??pricing?.hourly_price??null;
-      if(providerPrice===null||providerPrice===undefined||String(providerPrice).trim()==="") return json({success:false,error:"Provisioning blocked: the E2E provider catalogue returned no recognized price for this plan. Verify the current provider quote before retrying."},409);
+      if(providerPrice===null||providerPrice===undefined||String(providerPrice).trim()==="") return json({success:false,error:`Provisioning blocked: E2E returned no verified price for plan ${plan} in ${c.location}. The image catalogue price is unavailable; verify the current provider quote before retrying. No VPS was created.`,plan,region:c.location,price_verified:false},409);
       const providerPriceToken=typeof providerPrice==="string"?providerPrice:JSON.stringify(providerPrice);
       if(String(body.confirmed_price??"")!==providerPriceToken) return json({success:false,error:"The confirmed price does not match the latest provider catalogue response. Reload plans and confirm the current price again."},409);
       const {count:activeCount,error:countError}=await admin.from("lab_workspaces").select("id",{count:"exact",head:true})
@@ -797,7 +797,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         if(!body.estimate||Number(body.estimate.total)!==estimate.total) return json({success:false,error:"Recalculate the partner estimate before submitting."},409);
       }
       const emails=Array.isArray(body.external_user_emails)?[...new Set(body.external_user_emails.map((x:unknown)=>String(x).trim().toLowerCase()).filter(Boolean))]:[];
-      if(external&&(emails.length<1||emails.length>200||emails.some((x:string)=>! /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(x)))) return json({success:false,error:"Enter 1–200 valid additional account email addresses."},400);
+      if(external&&(emails.length<1||emails.length>200||emails.some((x:string)=>! /^[^\s@]+@[^\s@]+\\.[^\s@]+$/.test(x)))) return json({success:false,error:"Enter 1–200 valid additional account email addresses."},400);
       if(!external&&emails.length) return json({success:false,error:"External account emails are only allowed for external deployments."},400);
       const accessModel=String(body.access_model||"hybrid");
       if(!["hybrid","persistent","ephemeral"].includes(accessModel)) return json({success:false,error:"Invalid workspace model."},400);
