@@ -1,0 +1,21 @@
+[Unit]
+Description=NextGen DevSecOps AI VPS Preflight Agent
+Wants=network-online.target
+After=network-online.target k3s.service docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/nextgen-lab-agent.env
+ExecStart=/usr/bin/python3 /opt/nextgen/nextgen-vps-preflight-agent.py
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/var/log
+
+[Install]
+WantedBy=multi-user.target
