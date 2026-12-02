@@ -814,9 +814,23 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         ? ` Only ${allocated} of ${approvalResult.requested_students} requested learner workspaces were eligible; review enrolments and assignments.`
         : "";
       const emailResult=await sendApprovalNotifications(id);
-      const emailNote=emailResult.not_configured?" Approval email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.":emailResult.failed?` Approval email sent to ${emailResult.sent} learner(s); ${emailResult.failed} failed and can be retried.`:emailResult.sent?` Approval email sent to ${emailResult.sent} learner(s).`:emailResult.skipped?` Approval email was already sent to ${emailResult.skipped} learner(s); no duplicate email was sent.`:" Approval email was not required for this deployment.";
+      let adminNotice=" Admin notification email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.";
+      const resendKey=Deno.env.get("RESEND_API_KEY")||"";
+      const notifyFrom=Deno.env.get("LAB_NOTIFICATION_FROM_EMAIL")||Deno.env.get("CERTIFICATE_FROM_EMAIL")||"";
+      const notifyTo=Deno.env.get("LAB_ADMIN_NOTIFICATION_EMAIL")||"admissions@nextgendevsecops.in";
+      if(resendKey&&notifyFrom&&notifyTo){
+        try{
+          const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\\/$/,"");
+          const safe=(v:unknown)=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]||c));
+          const mail=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json"},body:JSON.stringify({from:notifyFrom,to:[notifyTo],subject:`Approved: ${approvalResult.deployment?.course_name||"Internal lab"} deployment request`,html:`<div style="font-family:Arial,sans-serif;color:#17243b"><h2>Internal lab request approved</h2><p>The request has been approved and ${allocated} learner workspace record(s) have been queued.</p><p>Course: <b>${safe(approvalResult.deployment?.course_name||"Internal lab")}</b></p><p>Request ID: ${safe(id)}</p><p><a href="${safe(site)}/admin-portal/">Open NextGen Admin Portal</a></p><p>No VPS has been provisioned by this approval notification.</p></div>`}),signal:AbortSignal.timeout(12000)});
+          adminNotice=mail.ok?" Admin approval notification email sent.":" Admin approval notification email failed; the approval remains recorded.";
+          if(!mail.ok)console.error("lab admin approval email failed",JSON.stringify({request_id:id,http_status:mail.status}));
+        }catch(mailError){adminNotice=" Admin approval notification email failed; the approval remains recorded.";console.error("lab admin approval email failed",JSON.stringify({request_id:id,error_name:mailError instanceof Error?mailError.name:"UnknownError"}));}
+      }
+      const emailNote=emailResult.not_configured?" Learner approval email not sent: configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL.":emailResult.failed?` Learner approval email sent to ${emailResult.sent} learner(s); ${emailResult.failed} failed and can be retried.`:emailResult.sent?` Learner approval email sent to ${emailResult.sent} learner(s).`:emailResult.skipped?` Learner approval email was already sent to ${emailResult.skipped} learner(s); no duplicate email was sent.`:" Learner approval email was not required for this deployment.";
       return json({success:true,deployment:approvalResult.deployment,workspaces_allocated:allocated,provider_provisioning:false,approval_email:emailResult,
-        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote}${emailNote} VPS provisioning remains disabled.`});
+        admin_notification_status:adminNotice.includes("sent")?"sent":"failed_or_not_configured",
+        message:`Deployment approved. ${allocated} learner workspace record(s) queued.${allocationNote}${emailNote}${adminNotice} VPS provisioning remains disabled.`});
     }
 
     if(action==="estimate") {
@@ -876,26 +890,10 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       }).select("id,status").single();
       if(error) throw error;
 
-      // Notify the configured admin mailbox that a new internal lab deployment needs approval.
-      // Email failure never rolls back the request: the request remains visible in Admin Dashboard.
-      let notificationStatus="not_configured";
-      const resendKey=Deno.env.get("RESEND_API_KEY")||"";
-      const notifyTo=Deno.env.get("LAB_ADMIN_NOTIFICATION_EMAIL")||"admissions@nextgendevsecops.in";
-      const notifyFrom=Deno.env.get("LAB_NOTIFICATION_FROM_EMAIL")||Deno.env.get("CERTIFICATE_FROM_EMAIL")||"";
-      if(resendKey&&notifyFrom&&notifyTo){
-        const esc=(value:unknown)=>String(value??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
-        const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\/$/,"");
-        const html=`<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#17243b"><h2>Lab deployment approval required</h2><p>A new NextGen lab deployment request is waiting for admin review.</p><table style="border-collapse:collapse;width:100%"><tr><td style="padding:8px;border-bottom:1px solid #ddd">Course</td><td style="padding:8px;border-bottom:1px solid #ddd"><strong>${esc(course.name)}</strong></td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Learners</td><td style="padding:8px;border-bottom:1px solid #ddd">${Number(body.student_count)}</td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Duration</td><td style="padding:8px;border-bottom:1px solid #ddd">${duration} days</td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Workspace model</td><td style="padding:8px;border-bottom:1px solid #ddd">${esc(accessModel)}</td></tr><tr><td style="padding:8px;border-bottom:1px solid #ddd">Request ID</td><td style="padding:8px;border-bottom:1px solid #ddd">${esc(data.id)}</td></tr></table><p>No cloud workspace has been created yet. Review and approve the request in the <a href="${esc(site)}/admin-portal/">NextGen Admin Portal</a>.</p></div>`;
-        try{
-          const mail=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json"},body:JSON.stringify({from:notifyFrom,to:[notifyTo],subject:`Approval required: ${course.name} lab deployment`,html}),signal:AbortSignal.timeout(12000)});
-          if(!mail.ok){console.error("lab approval notification failed",JSON.stringify({request_id:requestId,http_status:mail.status}));notificationStatus="failed";}
-          else notificationStatus="sent";
-        }catch(mailError){
-          console.error("lab approval notification failed",JSON.stringify({request_id:requestId,error_name:mailError instanceof Error?mailError.name:"UnknownError"}));
-          notificationStatus="failed";
-        }
-      }
-      const notificationMessage=notificationStatus==="sent"?" Admin notification email sent.":notificationStatus==="failed"?" Admin notification email failed; the request remains available in the dashboard.":" Configure RESEND_API_KEY and LAB_NOTIFICATION_FROM_EMAIL to enable admin email notifications.";
+      // Admin notification is intentionally deferred until an administrator approves
+      // the request. Saving a request must not claim that an email has been sent.
+      const notificationStatus="deferred_until_approval";
+      const notificationMessage=" Admin notification will be sent after this request is approved.";
       return json({success:true,deployment:data,notification_status:notificationStatus,message:"Internal lab request saved for admin approval. No VPS has been rented or provisioned."+notificationMessage});
     }
     if(["provision","extend","destroy"].includes(action))
