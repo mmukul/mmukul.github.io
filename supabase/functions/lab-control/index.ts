@@ -233,7 +233,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const configuredImage=String(body.image||Deno.env.get("E2E_OS_IMAGE_ID")||Deno.env.get("NEXTGEN_DEFAULT_CLOUD_IMAGE")||"").trim();
       let selectedEntry:any=null; let cataloguePrice:any=null; let priceUnit=""; let priceCurrency="";
       if(apiOk&&configuredPlan&&configuredImage){
-        selectedEntry=plans.find((p:any)=>String(p?.plan??p?.plan_id??p?.plan_sku??p?.sku??p?.sku_id??p?.flavour??p?.flavour_id??p?.slug??p?.configuration_id??p?.configuration_sku??"").trim()===configuredPlan.trim() && String(p?.image??p?.image_id??p?.os_image??p?.os_image_id??p?.image_uuid??p?.image_slug??p?.template_id??"").trim()===configuredImage.trim() && String(p?.location??p?.region??c.location).toLowerCase()===c.location.toLowerCase())||null;
+        selectedEntry=plans.find((p:any)=>String(p?.plan??p?.plan_id??p?.plan_sku??p?.sku??p?.sku_id??p?.flavour??p?.flavor??p?.flavour_id??p?.flavor_id??p?.slug??p?.configuration_id??p?.configuration_sku??p?.configuration?.id??"").trim().toLowerCase()===configuredPlan.toLowerCase() && String(p?.image??p?.image_id??p?.os_image??p?.os_image_id??p?.image_uuid??p?.image_slug??p?.template_id??p?.image?.id??"").trim().toLowerCase()===configuredImage.toLowerCase() && String(p?.location??p?.region??p?.region_name??c.location).toLowerCase()===c.location.toLowerCase())||null;
         if(selectedEntry){
           const pricing=selectedEntry?.pricing&&typeof selectedEntry.pricing==="object"?selectedEntry.pricing:{};
           cataloguePrice=selectedEntry?.price??selectedEntry?.monthly_price??selectedEntry?.price_per_month??selectedEntry?.hourly_price??selectedEntry?.price_per_hour??selectedEntry?.cost??selectedEntry?.amount??pricing?.monthly??pricing?.monthly_price??pricing?.price_per_month??pricing?.hourly??pricing?.hourly_price??pricing?.price_per_hour??pricing?.amount??pricing?.value??null;
@@ -243,8 +243,8 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         }
       }
       add("plan_sku",Boolean(selectedEntry),selectedEntry?`Exact plan SKU and OS image match the live E2E catalogue for ${c.location}.`:(configuredPlan&&configuredImage?`Configured plan/image was not found in the live E2E catalogue for ${c.location}. Refresh the catalogue and use the exact plan SKU and image ID.`:"Select a plan and OS image from the live E2E catalogue, or configure E2E_PLAN_SKU and E2E_OS_IMAGE_ID server-side."));
-      const selectedOs=selectedEntry?.os??selectedEntry?.operating_system??selectedEntry?.os_details??selectedEntry?.os_name??selectedEntry?.operating_system_name??{};
-      const selectedOsText=String((typeof selectedOs==="string"?selectedOs:(selectedOs?.name??selectedOs?.distribution??selectedOs?.distro??selectedOs?.family??selectedOs?.title??selectedOs?.label))||selectedEntry?.os_name||selectedEntry?.operating_system_name||selectedEntry?.image_name||selectedEntry?.name||selectedEntry?.image||selectedEntry?.image_id||selectedEntry?.os_image||selectedEntry?.os_image_id||selectedEntry?.image_slug||"");
+      const selectedOs=selectedEntry?.os??selectedEntry?.operating_system??selectedEntry?.os_details??selectedEntry?.image_metadata??selectedEntry?.image_info??selectedEntry?.os_name??selectedEntry?.operating_system_name??{};
+      const selectedOsText=String((typeof selectedOs==="string"?selectedOs:selectedOs?.name||selectedOs?.distribution||selectedOs?.family)||selectedEntry?.os_name||selectedEntry?.operating_system_name||selectedEntry?.image_name||selectedEntry?.image_label||selectedEntry?.distribution||selectedEntry?.distro||selectedEntry?.name||selectedEntry?.image||selectedEntry?.image_id||selectedEntry?.os_image||selectedEntry?.os_image_id||selectedEntry?.image_slug||"");
       add("rocky_linux_image",Boolean(selectedEntry)&&/rocky/i.test(selectedOsText),selectedEntry&&/rocky/i.test(selectedOsText)?`Selected image is identified as ${selectedOsText}.`:`The selected live catalogue image is not explicitly identified as Rocky Linux (${selectedOsText||"OS metadata missing"}). Select a Rocky Linux image; provisioning remains blocked.`);
       const priceAmount=typeof cataloguePrice==="number"?cataloguePrice:(typeof cataloguePrice==="string"?Number(cataloguePrice.replace(/[^0-9.]/g,"")):Number(cataloguePrice?.amount??cataloguePrice?.value??NaN));
       const priceOk=Boolean(selectedEntry)&&Number.isFinite(priceAmount)&&priceAmount>0&&["hour","hourly","hr","day","daily","month","monthly"].includes(priceUnit)&&priceCurrency==="INR";
@@ -468,8 +468,8 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const candidates=[data,data?.data,data?.results,data?.images,data?.items,data?.data?.results,data?.data?.images,data?.data?.items];
       const rawPlans:any[]=candidates.find((v:any)=>Array.isArray(v))||[];
       const plans=rawPlans.map((p:any)=>{
-        const os=p?.os??p?.operating_system??p?.os_name??p?.operating_system_name??{};
-        const osName=typeof os==="string"?os:(os?.name??p?.os_name??p?.operating_system_name??p?.image_name??null);
+        const os=p?.os??p?.operating_system??p?.os_details??p?.image_metadata??p?.image_info??p?.os_name??p?.operating_system_name??{};
+        const osName=typeof os==="string"?os:(os?.name??os?.distribution??os?.family??p?.os_name??p?.operating_system_name??p?.image_name??p?.image_label??p?.distribution??p?.distro??null);
         const specs=p?.specs||p?.configuration||p?.resources||{};
         const pricing=p?.pricing&&typeof p.pricing==="object"?p.pricing:{};
         const price=p?.price??p?.monthly_price??p?.price_per_month??p?.hourly_price??p?.price_per_hour??p?.cost??p?.amount??pricing?.monthly??pricing?.monthly_price??pricing?.price_per_month??pricing?.hourly??pricing?.hourly_price??pricing?.price_per_hour??pricing?.amount??pricing?.value??null;
@@ -477,8 +477,8 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         const priceUnit=/hour|\bhr\b/.test(rawUnit)?"hour":/day/.test(rawUnit)?"day":/month/.test(rawUnit)?"month":null;
         const currency=p?.currency??p?.price_currency??p?.price?.currency??pricing?.currency??null;
         return {
-          plan:p?.plan??p?.plan_id??p?.plan_sku??p?.sku??p?.sku_id??p?.flavour??p?.flavour_id??p?.slug??p?.configuration_id??p?.configuration_sku??null,
-          image:p?.image??p?.image_id??p?.os_image??p?.os_image_id??p?.image_uuid??p?.image_slug??p?.template_id??null,
+          plan:p?.plan??p?.plan_id??p?.plan_sku??p?.sku??p?.sku_id??p?.flavour??p?.flavor??p?.flavour_id??p?.flavor_id??p?.slug??p?.configuration_id??p?.configuration_sku??p?.configuration?.id??null,
+          image:p?.image??p?.image_id??p?.os_image??p?.os_image_id??p?.image_uuid??p?.image_slug??p?.template_id??p?.image?.id??null,
           name:p?.name??p?.label??p?.display_name??null,
           os:{name:osName,version:typeof os==="object"?(os?.version??p?.os_version??null):(p?.os_version??null)},
           specs:{vcpu:specs?.vcpu??specs?.cpu??p?.vcpu??null,ram:specs?.ram??specs?.memory??p?.ram??null,disk:specs?.disk??specs?.storage??p?.disk??null},
