@@ -820,7 +820,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const notifyTo=Deno.env.get("LAB_ADMIN_NOTIFICATION_EMAIL")||"admissions@nextgendevsecops.in";
       if(resendKey&&notifyFrom&&notifyTo){
         try{
-          const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\\/$/,"");
+          const site=(Deno.env.get("SITE_URL")||"https://nextgendevsecops.in").replace(/\/$/,"");
           const safe=(v:unknown)=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]||c));
           const mail=await fetch("https://api.resend.com/emails",{method:"POST",headers:{"Authorization":`Bearer ${resendKey}`,"Content-Type":"application/json"},body:JSON.stringify({from:notifyFrom,to:[notifyTo],subject:`Approved: ${approvalResult.deployment?.course_name||"Internal lab"} deployment request`,html:`<div style="font-family:Arial,sans-serif;color:#17243b"><h2>Internal lab request approved</h2><p>The request has been approved and ${allocated} learner workspace record(s) have been queued.</p><p>Course: <b>${safe(approvalResult.deployment?.course_name||"Internal lab")}</b></p><p>Request ID: ${safe(id)}</p><p><a href="${safe(site)}/admin-portal/">Open NextGen Admin Portal</a></p><p>No VPS has been provisioned by this approval notification.</p></div>`}),signal:AbortSignal.timeout(12000)});
           adminNotice=mail.ok?" Admin approval notification email sent.":" Admin approval notification email failed; the approval remains recorded.";
