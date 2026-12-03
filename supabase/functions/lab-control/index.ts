@@ -341,13 +341,15 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         if(deploymentError||!deployment||deployment.deployment_type!=="internal"||deployment.status!=="approved") return json({success:false,error:"Your lab assignment is awaiting administrator approval."},409);
         if(!e2eWriteAllowed()) return json({success:false,error:"Your lab is approved, but automatic workspace creation is not enabled yet. Please contact your trainer."},503);
         const providerFresh=new Date(Date.now()-30*60*1000).toISOString();
-        const hostFresh=new Date(Date.now()-24*60*60*1000).toISOString();
-        const [{data:providerPreflight,error:providerPreflightError},{data:hostPreflight,error:hostPreflightError}]=await Promise.all([
-          admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","pre_provision").gte("created_at",providerFresh).order("created_at",{ascending:false}).limit(1).maybeSingle(),
-          admin.from("infrastructure_preflight_runs").select("id,status,created_at").eq("scope","host").gte("created_at",hostFresh).order("created_at",{ascending:false}).limit(1).maybeSingle()
-        ]);
-        if(providerPreflightError||hostPreflightError) return json({success:false,error:"Infrastructure preflight history is unavailable. Administrator action is required."},503);
-        if(!providerPreflight||providerPreflight.status!=="passed"||!hostPreflight||hostPreflight.status!=="passed") return json({success:false,error:"Lab launch is temporarily blocked until the latest E2E pre-provision checks and VPS host pre-installation checks have both passed."},503);
+        // A host pre-installation report cannot exist before this first VPS is created.
+        // Gate provider creation on the pre-provision check here. The host-agent
+        // pre-installation/security check remains mandatory before workspace_update
+        // can transition the workspace to READY and expose student access.
+        const {data:providerPreflight,error:providerPreflightError}=await admin.from("infrastructure_preflight_runs")
+          .select("id,status,created_at").eq("scope","pre_provision").gte("created_at",providerFresh)
+          .order("created_at",{ascending:false}).limit(1).maybeSingle();
+        if(providerPreflightError) return json({success:false,error:"E2E pre-provision check history is unavailable. Ask your administrator to run the infrastructure preflight check.",stage:"student_preflight"},503);
+        if(!providerPreflight||providerPreflight.status!=="passed") return json({success:false,error:"Cloud lab creation is blocked until the latest E2E pre-provision infrastructure checks pass. No VPS was created. Ask your administrator to run Preflight.",stage:"student_preflight"},503);
         const terminalOrigin=(Deno.env.get("NEXTGEN_TERMINAL_GATEWAY_ORIGIN")||"").replace(/\/$/,"");
         const terminalSecret=Deno.env.get("NEXTGEN_TERMINAL_GATEWAY_SECRET")||"";
         if(!terminalOrigin||terminalSecret.length<32) return json({success:false,error:"NextGen secure terminal access is not configured yet. Please contact your trainer."},503);
