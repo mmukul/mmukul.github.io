@@ -196,25 +196,47 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     // E2E Networks read-only API integration. This allowlist contains GET calls only.
     stage = "action_dispatch";
     const e2eConfig = () => ({
-      base: (Deno.env.get("E2E_API_BASE_URL") || "https://api.e2enetworks.com/myaccount").replace(/\/$/, ""),
+      // This is the MyAccount API root, not the docs host and not an individual endpoint.
+      base: (Deno.env.get("E2E_API_BASE_URL") || "https://api.e2enetworks.com/myaccount").trim().replace(/\/+$/, ""),
       apiKey: Deno.env.get("E2E_API_KEY") || "",
       apiToken: Deno.env.get("E2E_API_TOKEN") || "",
       projectId: Deno.env.get("E2E_PROJECT_ID") || "62333",
       location: Deno.env.get("E2E_LOCATION") || "Chennai",
+      // Default is the path documented in the MyAccount OpenAPI spec. Override only
+      // when E2E publishes a changed catalogue route; never pin a plan/SKU/image here.
+      imageCataloguePath: (Deno.env.get("E2E_IMAGE_CATALOGUE_PATH") || "/api/v1/images/").trim(),
     });
     const e2eReady = (c: ReturnType<typeof e2eConfig>) => Boolean(c.apiKey && c.apiToken && c.projectId && c.location);
     const e2eGet = async (path: string) => {
       const c=e2eConfig();
       if(!e2eReady(c)) throw new Error("Cloud connection credentials are incomplete. Configure the server-side connection secrets.");
-      const u=new URL(c.base+path);
+      let u:URL;
+      try { u=new URL(c.base+path); } catch { throw new Error("Cloud API base URL is invalid. Set E2E_API_BASE_URL to https://api.e2enetworks.com/myaccount."); }
       u.searchParams.set("project_id",c.projectId);
       u.searchParams.set("apikey",c.apiKey);
       u.searchParams.set("location",c.location);
       const response=await fetch(u.toString(),{method:"GET",headers:{"Authorization":`Bearer ${c.apiToken}`,"Accept":"application/json"},signal:AbortSignal.timeout(15000)});
       const raw=await response.text();
-      let parsed:unknown; try{parsed=raw?JSON.parse(raw):{};}catch{parsed={message:"Provider returned a non-JSON response."};}
-      if(!response.ok) throw new Error(`Cloud API returned HTTP ${response.status}. Verify the server-side connection settings.`);
+      let parsed:any; try{parsed=raw?JSON.parse(raw):{};}catch{parsed={message:raw.slice(0,500)||"Provider returned a non-JSON response."};}
+      if(!response.ok) {
+        // Include the provider's safe response detail so a 404 can be distinguished
+        // from an incorrect API base, retired route, or account/project mismatch.
+        const detail=String(parsed?.detail??parsed?.message??parsed?.error??parsed?.errors?.[0]?.message??"").replace(/[\r\n\t]+/g," ").slice(0,240);
+        throw new Error(`Cloud API GET ${path} returned HTTP ${response.status}${detail?`: ${detail}`:""}. Check E2E_API_BASE_URL, E2E_IMAGE_CATALOGUE_PATH, project and region secrets.`);
+      }
       return parsed;
+    };
+    const e2eListImageCatalogue = async () => {
+      const c=e2eConfig();
+      const path=c.imageCataloguePath.startsWith("/")?c.imageCataloguePath:`/${c.imageCataloguePath}`;
+      const data:any=await e2eGet(path);
+      const candidates=[data,data?.data,data?.results,data?.images,data?.items,data?.data?.results,data?.data?.images,data?.data?.items,data?.data?.results?.images];
+      const entries:any[]=candidates.find((v:any)=>Array.isArray(v))||[];
+      if(!entries.length) {
+        const shape=data&&typeof data==="object"?Object.keys(data).slice(0,20).join(", "):typeof data;
+        throw new Error(`The provider catalogue endpoint responded successfully but returned no plan/image entries (response shape: ${shape||"empty"}). Verify the current MyAccount OpenAPI response schema.`);
+      }
+      return entries;
     };
     if(action==="preflight_run") {
       stage="preflight_run";
@@ -223,7 +245,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const add=(id:string,ok:boolean,message:string)=>checks.push({id,status:ok?"passed":"failed",message});
       add("credentials",e2eReady(c),e2eReady(c)?"E2E API credentials and project settings are present.":"E2E API credentials or project settings are incomplete.");
       let plans:any[]=[]; let apiOk=false;
-      try { const raw:any=await e2eGet("/api/v1/images/"); const candidates=[raw,raw?.data,raw?.results,raw?.images,raw?.items,raw?.data?.results,raw?.data?.images,raw?.data?.items]; plans=candidates.find((v:any)=>Array.isArray(v))||[]; apiOk=plans.length>0; } catch(e) { checks.push({id:"provider_api",status:"failed",message:String(e instanceof Error?e.message:e).slice(0,300)}); }
+      try { plans=await e2eListImageCatalogue(); apiOk=plans.length>0; } catch(e) { checks.push({id:"provider_api",status:"failed",message:String(e instanceof Error?e.message:e).slice(0,300)}); }
       if(!checks.some(x=>x.id==="provider_api")) add("provider_api",apiOk,apiOk?`E2E API responded with ${plans.length} OS/plan entries.`:"E2E API returned no usable OS/plan entries.");
       add("region",Boolean(c.location),`Configured region: ${c.location||"missing"}.`);
       // Validate the same live catalogue entry that the Admin Portal wizard will provision.
@@ -362,8 +384,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         if(!plan||!image||!sshKey) return json({success:false,error:"NextGen cloud setup is incomplete. Please contact your trainer."},503);
         if(sshKey.length>4096||! /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+\S+/.test(sshKey)||/[\r\n]/.test(sshKey)) return json({success:false,error:"NextGen cloud access is not configured correctly. Please contact your trainer."},503);
         const c=e2eConfig();
-        const planResponse:any=await e2eGet("/api/v1/images/");
-        const available=Array.isArray(planResponse?.data)?planResponse.data:[];
+        const available=await e2eListImageCatalogue();
         const selected=available.find((p:any)=>p?.plan===plan&&p?.image===image&&String(p?.location||"").toLowerCase()===c.location.toLowerCase());
         if(!selected) return json({success:false,error:"The approved NextGen environment plan is unavailable. Please contact your trainer."},409);
         const {count:activeCount,error:countError}=await admin.from("lab_workspaces").select("id",{count:"exact",head:true})
@@ -462,7 +483,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     }
     if(action==="e2e_list_os_plans") {
       stage="e2e_list_os_plans";
-      const data:any=await e2eGet("/api/v1/images/");
+      const data:any=await e2eListImageCatalogue();
       // Provider versions may wrap collections under data/results/images/items,
       // or return a direct array. Normalize common field aliases but retain only
       // safe, non-secret diagnostics in the response.
@@ -512,9 +533,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(!plan||!/^[A-Za-z0-9._-]{3,255}$/.test(plan)||!image||!/^[A-Za-z0-9.-]{2,120}$/.test(image)) return json({success:false,error:"Select a valid environment plan and image."},400);
       if(sshKey.length>4096||! /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+\S+/.test(sshKey)||/[\r\n]/.test(sshKey)) return json({success:false,error:"The NextGen bootstrap public key is missing or invalid. Configure NEXTGEN_BOOTSTRAP_SSH_PUBLIC_KEY in Supabase Edge Function Secrets."},400);
       const c=e2eConfig();
-      const plansResponse:any=await e2eGet("/api/v1/images/");
-      const candidates=[plansResponse,plansResponse?.data,plansResponse?.results,plansResponse?.images,plansResponse?.items,plansResponse?.data?.results,plansResponse?.data?.images,plansResponse?.data?.items];
-      const available:any[]=candidates.find((v:any)=>Array.isArray(v))||[];
+      const available:any[]=await e2eListImageCatalogue();
       const selected=available.find((p:any)=>(p?.plan??p?.plan_id??p?.flavour??p?.slug??p?.configuration_id)===plan&&(p?.image??p?.image_id??p?.os_image??p?.image_slug??p?.template_id)===image&&String(p?.location??p?.region??c.location).toLowerCase()===c.location.toLowerCase());
       if(!selected) return json({success:false,error:"The selected plan/image is not available in the configured region. Reload plans and select a matching entry."},409);
       const pricing=selected?.pricing&&typeof selected.pricing==="object"?selected.pricing:{};
