@@ -13,6 +13,8 @@ const json = (body: unknown, status=200) => new Response(JSON.stringify(body), {
 });
 Deno.serve(async (req) => {
   let stage = "request_received";
+  let body: any = {}; // Keep request context available to the outer catch handler.
+  let action = "unknown";
   const requestId = crypto.randomUUID();
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({success:false,error:"Method not allowed"},405);
@@ -29,7 +31,6 @@ Deno.serve(async (req) => {
     const {data:{user},error:userError}=await admin.auth.getUser(token);
     if(userError||!user) return json({success:false,error:"Invalid or expired Supabase session."},401);
     stage = "request_body";
-    let body: any;
     try {
       const parsed = await req.json();
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return json({success:false,error:"Request body must be a JSON object."},400);
@@ -37,7 +38,7 @@ Deno.serve(async (req) => {
     } catch {
       return json({success:false,error:"Request body contains invalid JSON."},400);
     }
-    const action=String(body.action||"");
+    action=String(body.action||"");
     stage = "role_check";
     const {data:profile,error:profileError}=await admin.from("profiles").select("role,status").eq("id",user.id).maybeSingle();
     if(profileError) throw new Error(`Account role lookup failed: ${profileError.message}`);
@@ -78,13 +79,16 @@ Deno.serve(async (req) => {
       ];
       // Fetch optional fields separately. A missing optional column is logged
       // in the response diagnostics but never blocks the core deployment list.
-      const optionalResult=await admin.from("lab_deployments")
-        .select(`id,${optionalColumns.join(",")}`)
-        .in("id",allDeployments.map((d:any)=>d.id).filter(Boolean));
-      const optionalFieldsAvailable=!optionalResult.error;
-      if(!optionalResult.error) {
-        const optionalById=new Map((optionalResult.data||[]).map((d:any)=>[String(d.id),d]));
-        allDeployments=allDeployments.map((d:any)=>({...d,...(optionalById.get(String(d.id))||{})}));
+      let optionalFieldsAvailable=true;
+      if(allDeployments.length) {
+        const optionalResult=await admin.from("lab_deployments")
+          .select(`id,${optionalColumns.join(",")}`)
+          .in("id",allDeployments.map((d:any)=>d.id).filter(Boolean));
+        optionalFieldsAvailable=!optionalResult.error;
+        if(!optionalResult.error) {
+          const optionalById=new Map((optionalResult.data||[]).map((d:any)=>[String(d.id),d]));
+          allDeployments=allDeployments.map((d:any)=>({...d,...(optionalById.get(String(d.id))||{})}));
+        }
       }
       // Keep internal/NextGen rows and rows with a missing type; do not silently hide
       // requests because of case or whitespace differences in deployment_type.
@@ -225,7 +229,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     };
 
     // E2E Networks read-only API integration. This allowlist contains GET calls only.
-    stage = "action_dispatch";
+    stage = `action_dispatch:${action || "unknown"}`;
     const e2eConfig = () => ({
       // This is the MyAccount API root, not the docs host and not an individual endpoint.
       base: (Deno.env.get("E2E_API_BASE_URL") || "https://api.e2enetworks.com/myaccount").trim().replace(/\/+$/, ""),
@@ -1022,7 +1026,13 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     }
     // Include a correlation ID and processing stage so failures can be diagnosed without
     // exposing credentials, request headers, or provider response bodies.
-    console.error("lab-control failure", JSON.stringify({request_id:requestId,stage,error_name:name,message}));
-    return json({success:false,error:message,stage,request_id:requestId},500);
+    const failedAction = action || (typeof body === "object" && body ? String(body.action || "unknown") : "unknown");
+    console.error("lab-control failure", JSON.stringify({
+      request_id:requestId, stage, action:failedAction, error_name:name, message
+    }));
+    return json({
+      success:false, error:message, stage, action:failedAction,
+      error_name:name, request_id:requestId
+    },500);
   }
 });
