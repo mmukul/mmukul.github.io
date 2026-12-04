@@ -47,7 +47,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_setup_job_create","local_setup_job_list","local_setup_job_cancel","runner_enrollment_create","runner_enrollment_revoke"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_lab_admin_assign","local_lab_request_list","local_lab_request_approve","local_lab_request_reject","local_setup_job_list","local_setup_job_cancel","runner_enrollment_create","runner_enrollment_revoke"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -901,58 +901,94 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const total=(Number(profile.base_vps_daily)+workers*Number(profile.worker_vps_daily)+students*Number(profile.storage_daily_per_student)+Number(profile.backup_daily))*days;
       return json({success:true,estimate:{currency:profile.currency,total:Number(total.toFixed(2)),per_student:Number((total/students).toFixed(2)),students,days,workers,assumptions:"Uses admin-configured daily VPS, worker, storage and backup rates. Excludes taxes and unconfigured provider charges."}});
     }
+    if(action==="local_lab_admin_assign") {
+      stage="local_lab_admin_assign";
+      const studentId=String(body.student_id||"").trim(),courseId=String(body.course_id||"").trim();
+      if(!studentId||!courseId) return json({success:false,error:"Select a student and course."},400);
+      const {data:student,error:studentError}=await admin.from("profiles").select("id,full_name,role,status").eq("id",studentId).maybeSingle();
+      if(studentError) throw studentError;
+      if(!student||student.role!=="student"||student.status!=="active") return json({success:false,error:"Select an active student account."},400);
+      const {data:course,error:courseError}=await admin.from("courses").select("id,name").eq("id",courseId).maybeSingle();
+      if(courseError) throw courseError;
+      if(!course) return json({success:false,error:"Selected course was not found."},404);
+      const {data:existing,error:existingError}=await admin.from("local_lab_requests").select("id,status").eq("student_id",studentId).eq("course_id",courseId).in("status",["approved","pending"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
+      if(existingError) throw existingError;
+      if(existing?.status==="approved") return json({success:false,error:"A Local Lab is already assigned to this student for this course."},409);
+      let requestId=existing?.id;
+      if(existing?.status==="pending"){
+        const {error:updateError}=await admin.from("local_lab_requests").update({status:"approved",reviewed_by:user.id,reviewed_at:new Date().toISOString(),updated_at:new Date().toISOString(),admin_note:"Assigned directly by administrator."}).eq("id",requestId);
+        if(updateError) throw updateError;
+      } else {
+        const {data:request,error:requestError}=await admin.from("local_lab_requests").insert({student_id:studentId,course_id:courseId,student_name:student.full_name||"Student",course_name:course.name,status:"approved",reviewed_by:user.id,reviewed_at:new Date().toISOString(),admin_note:"Assigned directly by administrator."}).select("id").single();
+        if(requestError) throw requestError;
+        requestId=request.id;
+      }
+      const {data:jobExisting,error:jobLookupError}=await admin.from("local_lab_setup_jobs").select("id,status").eq("local_lab_request_id",requestId).in("status",["queued","claimed","running","verification","completed"]).limit(1).maybeSingle();
+      if(jobLookupError) throw jobLookupError;
+      let job=jobExisting;
+      if(!job){
+        const {data:created,error:createError}=await admin.from("local_lab_setup_jobs").insert({deployment_id:null,local_lab_request_id:requestId,student_id:studentId,student_name:student.full_name||"Student",course_id:courseId,course_name:course.name,status:"queued",progress:0,message:"Assigned by administrator. Waiting for the student's Windows setup runner."}).select("id,status,progress").single();
+        if(createError) throw createError;
+        job=created;
+      }
+      return json({success:true,request_id:requestId,job,message:"Local Lab assigned to the student. No Cloud deployment or E2E provisioning was triggered."});
+    }
+    if(action==="local_lab_request_list") {
+      stage="local_lab_request_list";
+      const {data,error}=await admin.from("local_lab_requests")
+        .select("id,student_id,student_name,course_id,course_name,status,request_note,admin_note,created_at,reviewed_at")
+        .order("created_at",{ascending:false}).limit(200);
+      if(error) throw new Error(`Unable to load Local Lab requests. Apply local-lab-independent-workflow-v417.sql: ${error.message}`);
+      return json({success:true,requests:data||[]});
+    }
+    if(action==="local_lab_request_approve") {
+      stage="local_lab_request_approve";
+      const requestId=String(body.request_id||"").trim();
+      if(!requestId) return json({success:false,error:"Select a Local Lab request."},400);
+      const {data:reqRow,error:reqError}=await admin.from("local_lab_requests").select("id,student_id,student_name,course_id,course_name,status").eq("id",requestId).maybeSingle();
+      if(reqError) throw reqError;
+      if(!reqRow) return json({success:false,error:"Local Lab request was not found."},404);
+      if(reqRow.status!=="pending") return json({success:false,error:"Only pending Local Lab requests can be approved."},409);
+      const {data:existing,error:existingError}=await admin.from("local_lab_setup_jobs").select("id,status").eq("local_lab_request_id",requestId).in("status",["queued","claimed","running","verification"]).limit(1).maybeSingle();
+      if(existingError) throw existingError;
+      let job=existing;
+      if(!job){
+        const {data:created,error:createError}=await admin.from("local_lab_setup_jobs").insert({
+          deployment_id:null,local_lab_request_id:requestId,student_id:reqRow.student_id,student_name:reqRow.student_name,
+          course_id:reqRow.course_id,course_name:reqRow.course_name,status:"queued",progress:0,
+          message:"Approved. Waiting for the student's authenticated Windows setup runner."
+        }).select("id,status,progress,message,created_at").single();
+        if(createError) throw new Error(`Unable to create independent Local Lab setup job: ${createError.message}`);
+        job=created;
+      }
+      const {data:approved,error:approveError}=await admin.from("local_lab_requests").update({status:"approved",reviewed_by:user.id,reviewed_at:new Date().toISOString(),updated_at:new Date().toISOString()}).eq("id",requestId).eq("status","pending").select("id,status").maybeSingle();
+      if(approveError) throw approveError;
+      if(!approved) return json({success:false,error:"Request status changed. Refresh the request list."},409);
+      return json({success:true,request:approved,job,message:"Local Lab request approved and an independent local setup job was created. No Cloud deployment or E2E provisioning was triggered."});
+    }
+    if(action==="local_lab_request_reject") {
+      stage="local_lab_request_reject";
+      const requestId=String(body.request_id||"").trim();
+      if(!requestId) return json({success:false,error:"Select a Local Lab request."},400);
+      const {data:rejected,error}=await admin.from("local_lab_requests").update({status:"rejected",reviewed_by:user.id,reviewed_at:new Date().toISOString(),admin_note:String(body.admin_note||"").slice(0,500),updated_at:new Date().toISOString()}).eq("id",requestId).eq("status","pending").select("id,status").maybeSingle();
+      if(error) throw error;
+      if(!rejected) return json({success:false,error:"Pending Local Lab request was not found."},409);
+      return json({success:true,request:rejected,message:"Local Lab request rejected. No Cloud workflow was changed."});
+    }
     if(action==="local_setup_job_list") {
       stage="local_setup_job_list";
-      const deploymentId=String(body.deployment_id||"").trim();
       let query=admin.from("local_lab_setup_jobs")
-        .select("id,deployment_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at,agent_id,agent_hostname")
+        .select("id,local_lab_request_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at,agent_id,agent_hostname")
         .order("created_at",{ascending:false}).limit(100);
-      if(deploymentId) query=query.eq("deployment_id",deploymentId);
       const {data,error}=await query;
       if(error) throw new Error(`Unable to load Local Lab setup jobs. Apply supabase/local-lab-setup-v381.sql and retry: ${error.message}`);
       return json({success:true,jobs:data||[]});
     }
     if(action==="local_setup_job_create") {
-      stage="local_setup_job_create";
-      const deploymentId=String(body.deployment_id||"").trim();
-      if(!deploymentId) return json({success:false,error:"Select an approved individual Local Lab deployment."},400);
-      const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
-        .select("id,course_id,course_name,student_id,student_name,student_count,status,lab_platform")
-        .eq("id",deploymentId).maybeSingle();
-      if(deploymentError) throw new Error(`Unable to validate deployment: ${deploymentError.message}`);
-      if(!deployment) return json({success:false,error:"Deployment was not found."},404);
-      if(deployment.status!=="approved") return json({success:false,error:"Approve the deployment before queuing Local Lab installation."},409);
-      if(String(deployment.lab_platform||"").toLowerCase()!=="local") return json({success:false,error:"This deployment is not configured for Local Lab."},400);
-      if(!deployment.student_id || Number(deployment.student_count||0)!==1) return json({success:false,error:"One-click Local Lab setup currently requires an individual student deployment."},409);
-      const {data:existing,error:existingError}=await admin.from("local_lab_setup_jobs")
-        .select("id,status").eq("deployment_id",deploymentId)
-        .in("status",["queued","claimed","running","verification"]).limit(1).maybeSingle();
-      if(existingError) throw new Error(`Unable to check existing setup job. Apply supabase/local-lab-setup-v381.sql: ${existingError.message}`);
-      if(existing) return json({success:true,job:existing,message:"A Local Lab setup job is already active for this deployment."},202);
-      const {data:job,error}=await admin.from("local_lab_setup_jobs").insert({
-        deployment_id:deployment.id,student_id:deployment.student_id,student_name:deployment.student_name,
-        course_id:deployment.course_id,course_name:deployment.course_name,status:"queued",progress:0,
-        message:"Waiting for the student's authenticated Windows setup runner."
-      }).select("id,status,progress,message,created_at").single();
-      if(error) throw new Error(`Unable to queue Local Lab setup. Apply supabase/local-lab-setup-v381.sql: ${error.message}`);
-      return json({success:true,job,message:"Local Lab setup queued. The student's Windows runner must be online to execute installation."},202);
+      return json({success:false,error:"This legacy deployment-based action is disabled. Approve a request in the independent Local Lab Requests workflow instead."},410);
     }
     if(action==="runner_enrollment_create") {
-      stage="runner_enrollment_create";
-      const deploymentId=String(body.deployment_id||"").trim();
-      if(!deploymentId) return json({success:false,error:"Select an approved Local Lab deployment."},400);
-      const {data:deployment,error:depError}=await admin.from("lab_deployments").select("id,student_id,student_name,course_name,status,lab_platform,student_count").eq("id",deploymentId).maybeSingle();
-      if(depError) throw new Error(`Unable to validate deployment: ${depError.message}`);
-      if(!deployment || deployment.status!=="approved" || String(deployment.lab_platform||"").toLowerCase()!=="local" || !deployment.student_id || Number(deployment.student_count||0)!==1) return json({success:false,error:"Enrollment requires an approved individual Local Lab deployment."},409);
-      const {data:job,error:jobError}=await admin.from("local_lab_setup_jobs").select("id,status").eq("deployment_id",deploymentId).in("status",["queued","claimed","running","verification"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
-      if(jobError) throw new Error(`Unable to find an active setup job: ${jobError.message}`);
-      if(!job) return json({success:false,error:"Queue the Local Lab setup before enrolling a runner."},409);
-      const code=Array.from(crypto.getRandomValues(new Uint8Array(18))).map(x=>x.toString(16).padStart(2,"0")).join("");
-      const codeHash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code)))).map(x=>x.toString(16).padStart(2,"0")).join("");
-      const expiresAt=new Date(Date.now()+15*60*1000).toISOString();
-      const {error:insError}=await admin.from("local_lab_runner_enrollments").insert({deployment_id:deploymentId,job_id:job.id,student_id:deployment.student_id,code_hash:codeHash,expires_at:expiresAt,created_by:user.id});
-      if(insError) throw new Error(`Unable to create runner enrollment: ${insError.message}`);
-      return json({success:true,enrollment_code:code,expires_at:expiresAt,job_id:job.id,message:"One-time enrollment code created. Share it with the learner through a trusted channel; it expires in 15 minutes and is shown only once."});
+      return json({success:false,error:"Runner enrollment is student-initiated after approval of an independent Local Lab request."},410);
     }
     if(action==="runner_enrollment_revoke") {
       stage="runner_enrollment_revoke";
