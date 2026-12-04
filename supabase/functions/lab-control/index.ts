@@ -62,16 +62,30 @@ Deno.serve(async (req) => {
     // This avoids an empty approval queue when browser-side RLS policies are incomplete.
     if(action==="admin_list_deployments") {
       stage="admin_list_deployments";
+      // Compatibility-first projection: query only stable core columns first.
+      // Optional columns are added in a second pass so an unapplied migration
+      // cannot take down the entire Admin Portal deployment list.
+      const coreColumns="id,deployment_type,partner_name,course_name,student_count,status,expires_at,created_at";
       let deploymentResult=await admin.from("lab_deployments")
-        .select("id,deployment_type,partner_name,course_name,student_count,student_id,student_name,status,expires_at,rejection_reason,created_at,course_id,template_key,lab_platform")
+        .select(coreColumns)
         .order("created_at",{ascending:false}).limit(300);
-      if(deploymentResult.error && /rejection_reason|template_key|course_id/i.test(deploymentResult.error.message||"")) {
-        deploymentResult=await admin.from("lab_deployments")
-          .select("id,deployment_type,partner_name,course_name,student_count,status,expires_at,created_at,lab_platform")
-          .order("created_at",{ascending:false}).limit(300);
+      if(deploymentResult.error) {
+        throw new Error(`Unable to load lab deployments from lab_deployments: ${deploymentResult.error.message}`);
       }
-      if(deploymentResult.error) throw new Error(`Unable to load lab deployment approval queue: ${deploymentResult.error.message}`);
-      const allDeployments=deploymentResult.data||[];
+      let allDeployments:any[]=deploymentResult.data||[];
+      const optionalColumns=[
+        "student_id","student_name","rejection_reason","course_id","template_key","lab_platform"
+      ];
+      // Fetch optional fields separately. A missing optional column is logged
+      // in the response diagnostics but never blocks the core deployment list.
+      const optionalResult=await admin.from("lab_deployments")
+        .select(`id,${optionalColumns.join(",")}`)
+        .in("id",allDeployments.map((d:any)=>d.id).filter(Boolean));
+      const optionalFieldsAvailable=!optionalResult.error;
+      if(!optionalResult.error) {
+        const optionalById=new Map((optionalResult.data||[]).map((d:any)=>[String(d.id),d]));
+        allDeployments=allDeployments.map((d:any)=>({...d,...(optionalById.get(String(d.id))||{})}));
+      }
       // Keep internal/NextGen rows and rows with a missing type; do not silently hide
       // requests because of case or whitespace differences in deployment_type.
       const deployments=allDeployments.filter((d:any)=>{
@@ -79,17 +93,34 @@ Deno.serve(async (req) => {
         return !type || !["external","partner","external_labs"].includes(type);
       });
       const deploymentIds=deployments.map((d:any)=>d.id).filter(Boolean);
-      let workspaceCounts:Record<string,number>={};
+      const workspaceCounts:Record<string,number>={};
+      let workspaceCountsAvailable=true;
       if(deploymentIds.length) {
         const {data:workspaceRows,error:workspaceError}=await admin.from("lab_workspaces")
           .select("id,deployment_id").in("deployment_id",deploymentIds).limit(5000);
-        if(workspaceError) throw new Error(`Deployments loaded, but workspace counts could not be read: ${workspaceError.message}`);
-        for(const w of workspaceRows||[]) { const key=String(w.deployment_id); workspaceCounts[key]=(workspaceCounts[key]||0)+1; }
+        if(workspaceError) {
+          // Workspace counts are supplementary UI metadata. Keep the deployment
+          // queue available even if the workspace table/schema is behind.
+          workspaceCountsAvailable=false;
+          console.warn("admin_list_deployments: workspace counts unavailable",workspaceError.message);
+        } else {
+          for(const w of workspaceRows||[]) {
+            const key=String(w.deployment_id);
+            workspaceCounts[key]=(workspaceCounts[key]||0)+1;
+          }
+        }
       }
-      return json({success:true,deployments,workspace_counts:workspaceCounts,total:deployments.length,source:"admin_service_role"});
+      return json({
+        success:true,deployments,workspace_counts:workspaceCounts,total:deployments.length,
+        source:"admin_service_role",
+        diagnostics:{
+          optional_deployment_fields_available:optionalFieldsAvailable,
+          workspace_counts_available:workspaceCountsAvailable
+        }
+      });
     }
 
-    // Infrastructure Preflight v319. All writes use the service-role client after admin + MFA validation.
+        // Infrastructure Preflight v319. All writes use the service-role client after admin + MFA validation.
     if(action==="preflight_latest") {
       stage="preflight_latest";
       const {data,error}=await admin.from("infrastructure_preflight_runs").select("id,scope,deployment_type,status,checks,summary,created_at,executed_by").order("created_at",{ascending:false}).limit(20);
