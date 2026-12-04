@@ -46,7 +46,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_setup_job_create","local_setup_job_list","local_setup_job_cancel"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -63,11 +63,11 @@ Deno.serve(async (req) => {
     if(action==="admin_list_deployments") {
       stage="admin_list_deployments";
       let deploymentResult=await admin.from("lab_deployments")
-        .select("id,deployment_type,partner_name,course_name,student_count,student_id,student_name,status,expires_at,rejection_reason,created_at,course_id,template_key")
+        .select("id,deployment_type,partner_name,course_name,student_count,student_id,student_name,status,expires_at,rejection_reason,created_at,course_id,template_key,lab_platform")
         .order("created_at",{ascending:false}).limit(300);
       if(deploymentResult.error && /rejection_reason|template_key|course_id/i.test(deploymentResult.error.message||"")) {
         deploymentResult=await admin.from("lab_deployments")
-          .select("id,deployment_type,partner_name,course_name,student_count,status,expires_at,created_at")
+          .select("id,deployment_type,partner_name,course_name,student_count,status,expires_at,created_at,lab_platform")
           .order("created_at",{ascending:false}).limit(300);
       }
       if(deploymentResult.error) throw new Error(`Unable to load lab deployment approval queue: ${deploymentResult.error.message}`);
@@ -866,6 +866,54 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const total=(Number(profile.base_vps_daily)+workers*Number(profile.worker_vps_daily)+students*Number(profile.storage_daily_per_student)+Number(profile.backup_daily))*days;
       return json({success:true,estimate:{currency:profile.currency,total:Number(total.toFixed(2)),per_student:Number((total/students).toFixed(2)),students,days,workers,assumptions:"Uses admin-configured daily VPS, worker, storage and backup rates. Excludes taxes and unconfigured provider charges."}});
     }
+    if(action==="local_setup_job_list") {
+      stage="local_setup_job_list";
+      const deploymentId=String(body.deployment_id||"").trim();
+      let query=admin.from("local_lab_setup_jobs")
+        .select("id,deployment_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at,agent_id,agent_hostname")
+        .order("created_at",{ascending:false}).limit(100);
+      if(deploymentId) query=query.eq("deployment_id",deploymentId);
+      const {data,error}=await query;
+      if(error) throw new Error(`Unable to load Local Lab setup jobs. Apply supabase/local-lab-setup-v381.sql and retry: ${error.message}`);
+      return json({success:true,jobs:data||[]});
+    }
+    if(action==="local_setup_job_create") {
+      stage="local_setup_job_create";
+      const deploymentId=String(body.deployment_id||"").trim();
+      if(!deploymentId) return json({success:false,error:"Select an approved individual Local Lab deployment."},400);
+      const {data:deployment,error:deploymentError}=await admin.from("lab_deployments")
+        .select("id,course_id,course_name,student_id,student_name,student_count,status,lab_platform")
+        .eq("id",deploymentId).maybeSingle();
+      if(deploymentError) throw new Error(`Unable to validate deployment: ${deploymentError.message}`);
+      if(!deployment) return json({success:false,error:"Deployment was not found."},404);
+      if(deployment.status!=="approved") return json({success:false,error:"Approve the deployment before queuing Local Lab installation."},409);
+      if(String(deployment.lab_platform||"").toLowerCase()!=="local") return json({success:false,error:"This deployment is not configured for Local Lab."},400);
+      if(!deployment.student_id || Number(deployment.student_count||0)!==1) return json({success:false,error:"One-click Local Lab setup currently requires an individual student deployment."},409);
+      const {data:existing,error:existingError}=await admin.from("local_lab_setup_jobs")
+        .select("id,status").eq("deployment_id",deploymentId)
+        .in("status",["queued","claimed","running","verification"]).limit(1).maybeSingle();
+      if(existingError) throw new Error(`Unable to check existing setup job. Apply supabase/local-lab-setup-v381.sql: ${existingError.message}`);
+      if(existing) return json({success:true,job:existing,message:"A Local Lab setup job is already active for this deployment."},202);
+      const {data:job,error}=await admin.from("local_lab_setup_jobs").insert({
+        deployment_id:deployment.id,student_id:deployment.student_id,student_name:deployment.student_name,
+        course_id:deployment.course_id,course_name:deployment.course_name,status:"queued",progress:0,
+        message:"Waiting for the student's authenticated Windows setup runner."
+      }).select("id,status,progress,message,created_at").single();
+      if(error) throw new Error(`Unable to queue Local Lab setup. Apply supabase/local-lab-setup-v381.sql: ${error.message}`);
+      return json({success:true,job,message:"Local Lab setup queued. The student's Windows runner must be online to execute installation."},202);
+    }
+    if(action==="local_setup_job_cancel") {
+      stage="local_setup_job_cancel";
+      const jobId=String(body.job_id||"").trim();
+      if(!jobId) return json({success:false,error:"Select a Local Lab setup job."},400);
+      const {data:job,error}=await admin.from("local_lab_setup_jobs").update({
+        status:"cancelled",message:"Cancelled by administrator.",updated_at:new Date().toISOString()
+      }).eq("id",jobId).in("status",["queued","claimed","running","verification"])
+        .select("id,status").maybeSingle();
+      if(error) throw new Error(`Unable to cancel Local Lab setup job: ${error.message}`);
+      if(!job) return json({success:false,error:"Job was not found or is already completed."},409);
+      return json({success:true,job,message:"Local Lab setup job cancelled."});
+    }
     if(action==="request") {
       if(body.deployment_type!=="internal") return json({success:false,error:"External Labs is an independent service and cannot be created through NextGen Lab Management."},409);
       const external=false;
@@ -907,11 +955,11 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(body.student_id) {
         selectedStudentId=String(body.student_id);
         const {data:student,error:studentError}=await admin.from("profiles")
-          .select("id,full_name,name,student_name,role,status").eq("id",selectedStudentId).maybeSingle();
+          .select("id,full_name,role,status").eq("id",selectedStudentId).maybeSingle();
         if(studentError) throw new Error(`Unable to validate selected student: ${studentError.message}`);
         if(!student || String(student.role||"student").toLowerCase()!=="student" || String(student.status||"active").toLowerCase()!=="active")
           return json({success:false,error:"Select an active student profile for an individual lab."},400);
-        selectedStudentName=String(student.full_name||student.name||student.student_name||"").trim()||null;
+        selectedStudentName=String(student.full_name||body.student_name||"").trim()||null;
       }
       const {data,error}=await admin.from("lab_deployments").insert({
         deployment_type:body.deployment_type,partner_name:external?String(body.partner_name).trim():null,
@@ -934,8 +982,13 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       return json({success:false,error:"VPS lifecycle adapter is not installed. No infrastructure was changed. Configure and validate the provider adapter before enabling this action."},503);
     return json({success:false,error:"Unsupported lab action."},400);
   } catch(e: unknown) {
-    const message = e instanceof Error ? e.message : "Unexpected lab-control exception.";
+    let message = e instanceof Error ? e.message : "Unexpected lab-control exception.";
     const name = e instanceof Error ? e.name : "UnknownError";
+    // Give admins an actionable migration hint instead of an opaque 500 when v380
+    // student identity columns have not yet been applied to the project database.
+    if (/student_id|student_name/i.test(message) && /(column|schema cache|does not exist|could not find)/i.test(message)) {
+      message = "The v380 student-identity database migration is missing. Apply supabase/local-lab-individual-student-v380.sql, then redeploy lab-control and retry. Original database detail: " + message;
+    }
     // Include a correlation ID and processing stage so failures can be diagnosed without
     // exposing credentials, request headers, or provider response bodies.
     console.error("lab-control failure", JSON.stringify({request_id:requestId,stage,error_name:name,message}));
