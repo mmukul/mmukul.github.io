@@ -106,7 +106,7 @@ Deno.serve(async req=>{
    const {data:existing,error:existingError}=await db.from("local_lab_runners").select("id,student_id,job_id,deployment_id").eq("device_id",device).maybeSingle();if(existingError)throw existingError;
    if(existing && (existing.student_id!==e.student_id || existing.job_id!==e.job_id))return json({success:false,error:"This computer is already registered to a different student or Local Lab request. Ask an administrator to review the device registration."},409);
    let r:any;let insertError:any=null;
-   const runnerValues={deployment_id:null,local_lab_request_id:e.local_lab_request_id,job_id:e.job_id,student_id:e.student_id,device_id:device,hostname:String(b.hostname||"").slice(0,120),os_version:String(b.os_version||"").slice(0,120),runner_version:"v422",token_hash:await hash(token),status:"online",revoked_at:null,last_seen_at:new Date().toISOString()};
+   const runnerValues={deployment_id:null,local_lab_request_id:e.local_lab_request_id,job_id:e.job_id,student_id:e.student_id,device_id:device,hostname:String(b.hostname||"").slice(0,120),os_version:String(b.os_version||"").slice(0,120),runner_version:"v425",token_hash:await hash(token),status:"online",revoked_at:null,last_seen_at:new Date().toISOString()};
    if(existing){const updated=await db.from("local_lab_runners").update(runnerValues).eq("id",existing.id).select("id,local_lab_request_id,job_id").single();r=updated.data;insertError=updated.error;}
    else {const inserted=await db.from("local_lab_runners").insert(runnerValues).select("id,local_lab_request_id,job_id").single();r=inserted.data;insertError=inserted.error;}
    if(insertError)throw insertError;
@@ -119,8 +119,8 @@ Deno.serve(async req=>{
   const now=new Date().toISOString();
   if(action==="heartbeat"){
    const virtualBoxInstalled=typeof b.virtualbox_installed==="boolean"?b.virtualbox_installed:null;
-   const {error}=await db.from("local_lab_runners").update({status:"online",last_seen_at:now,hostname:String(b.hostname||"").slice(0,120),runner_version:"v422",virtualbox_installed:virtualBoxInstalled,virtualbox_version:b.virtualbox_version?String(b.virtualbox_version).slice(0,80):null,virtualbox_path:b.virtualbox_path?String(b.virtualbox_path).slice(0,500):null,virtualbox_detection:b.virtualbox_detection?String(b.virtualbox_detection).slice(0,60):null,virtualbox_checked_at:now}).eq("id",r.id);if(error)throw error;
-   await db.from("local_lab_setup_jobs").update({agent_id:r.device_id,agent_hostname:String(b.hostname||"").slice(0,120),agent_version:"v422",updated_at:now}).eq("id",r.job_id).in("status",["queued","claimed","running","verification"]);
+   const {error}=await db.from("local_lab_runners").update({status:"online",last_seen_at:now,hostname:String(b.hostname||"").slice(0,120),runner_version:"v425",virtualbox_installed:virtualBoxInstalled,virtualbox_version:b.virtualbox_version?String(b.virtualbox_version).slice(0,80):null,virtualbox_path:b.virtualbox_path?String(b.virtualbox_path).slice(0,500):null,virtualbox_detection:b.virtualbox_detection?String(b.virtualbox_detection).slice(0,60):null,virtualbox_checked_at:now}).eq("id",r.id);if(error)throw error;
+   await db.from("local_lab_setup_jobs").update({agent_id:r.device_id,agent_hostname:String(b.hostname||"").slice(0,120),agent_version:"v425",updated_at:now}).eq("id",r.job_id).in("status",["queued","claimed","running","verification"]);
    return json({success:true,status:"online",runner_id:r.id});
   }
   if(action==="claim"){
@@ -134,7 +134,7 @@ Deno.serve(async req=>{
    const progress=Math.max(0,Math.min(100,Number(b.progress)||0)),status=String(b.status||"running");
    if(!["running","verification","completed","failed","cancelled"].includes(status))return json({success:false,error:"Invalid job status"},400);
    const message=String(b.message||"Runner update").replace(/[\r\n\t]+/g," ").slice(0,400);
-   const {data:job,error}=await db.from("local_lab_setup_jobs").update({status,progress,message,agent_id:r.device_id,agent_hostname:String(b.hostname||"").slice(0,120),agent_version:"v422",updated_at:now,completed_at:["completed","failed","cancelled"].includes(status)?now:null}).eq("id",r.job_id).eq("student_id",r.student_id).in("status",["queued","claimed","running","verification"]).select("id,status,progress").maybeSingle();
+   const {data:job,error}=await db.from("local_lab_setup_jobs").update({status,progress,message,agent_id:r.device_id,agent_hostname:String(b.hostname||"").slice(0,120),agent_version:"v425",updated_at:now,completed_at:["completed","failed","cancelled"].includes(status)?now:null}).eq("id",r.job_id).eq("student_id",r.student_id).in("status",["queued","claimed","running","verification"]).select("id,status,progress").maybeSingle();
    if(error)throw error;if(!job)return json({success:false,error:"No active job is assigned to this runner"},409);
    await db.from("local_lab_runner_events").insert({runner_id:r.id,job_id:r.job_id,event_type:status,progress,message,details:{step:String(b.step||"").slice(0,80)}});
    return json({success:true,job});
