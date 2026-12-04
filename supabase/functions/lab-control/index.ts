@@ -950,12 +950,15 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       return json({success:true,job,message:"Local Lab setup job cancelled."});
     }
     if(action==="request") {
+      stage="request:validate_payload";
       if(body.deployment_type!=="internal") return json({success:false,error:"External Labs is an independent service and cannot be created through NextGen Lab Management."},409);
       const external=false;
+      stage="request:load_course";
       const {data:course,error:courseError}=await admin.from("courses").select("id,name,slug").eq("id",body.course_id).single();
       if(courseError||!course) return json({success:false,error:"Selected curriculum was not found."},400);
       // Resolve the actual lab template identifier. Course slugs (for example "genai")
       // are not interchangeable with lab template IDs (for example "genai-llm-practitioner").
+      stage="request:load_course_template";
       const {data:labTemplate,error:templateError}=await admin.from("lab_course_templates")
         .select("id,course_id,course_name,lab_category,level").eq("course_id",course.id).maybeSingle();
       if(templateError) throw new Error(`Unable to resolve the lab template for ${course.name}: ${templateError.message}`);
@@ -988,6 +991,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       let selectedStudentId:string|null=null;
       let selectedStudentName:string|null=null;
       if(body.student_id) {
+        stage="request:validate_student";
         selectedStudentId=String(body.student_id);
         const {data:student,error:studentError}=await admin.from("profiles")
           .select("id,full_name,role,status").eq("id",selectedStudentId).maybeSingle();
@@ -996,6 +1000,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
           return json({success:false,error:"Select an active student profile for an individual lab."},400);
         selectedStudentName=String(student.full_name||body.student_name||"").trim()||null;
       }
+      stage="request:insert_deployment";
       const {data,error}=await admin.from("lab_deployments").insert({
         deployment_type:body.deployment_type,partner_name:external?String(body.partner_name).trim():null,
         external_user_emails:emails,access_model:accessModel,starts_at:startAt.toISOString(),
@@ -1005,7 +1010,12 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         duration_days:duration,status:external?"quoted":"requested",estimate,created_by:user.id,
         expires_at:new Date(startAt.getTime()+duration*86400000).toISOString()
       }).select("id,status").single();
-      if(error) throw error;
+      if(error) {
+        // Supabase/PostgREST errors are plain objects, not necessarily Error instances.
+        // Convert them explicitly so the catch handler preserves the real DB failure.
+        const detail=[error.message,error.code?`code=${error.code}`:null,error.details?`details=${error.details}`:null,error.hint?`hint=${error.hint}`:null].filter(Boolean).join("; ");
+        throw new Error(`Unable to save lab deployment${detail?`: ${detail}`:"."}`);
+      }
 
       // Admin notification is intentionally deferred until an administrator approves
       // the request. Saving a request must not claim that an email has been sent.
@@ -1017,8 +1027,13 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       return json({success:false,error:"VPS lifecycle adapter is not installed. No infrastructure was changed. Configure and validate the provider adapter before enabling this action."},503);
     return json({success:false,error:"Unsupported lab action."},400);
   } catch(e: unknown) {
-    let message = e instanceof Error ? e.message : "Unexpected lab-control exception.";
-    const name = e instanceof Error ? e.name : "UnknownError";
+    const thrownRecord = e && typeof e === "object" ? e as Record<string, unknown> : null;
+    let message = e instanceof Error ? e.message : String(thrownRecord?.message || thrownRecord?.error_description || "Unexpected lab-control exception.");
+    const name = e instanceof Error ? e.name : String(thrownRecord?.name || thrownRecord?.code || "UnknownError");
+    if (!(e instanceof Error) && thrownRecord) {
+      const extra = [thrownRecord.code, thrownRecord.details, thrownRecord.hint].filter(Boolean).map(String).join("; ");
+      if (extra && message === "Unexpected lab-control exception.") message += ` (${extra})`;
+    }
     // Give admins an actionable migration hint instead of an opaque 500 when v380
     // student identity columns have not yet been applied to the project database.
     if (/student_id|student_name/i.test(message) && /(column|schema cache|does not exist|could not find)/i.test(message)) {
