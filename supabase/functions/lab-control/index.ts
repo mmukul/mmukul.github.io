@@ -941,7 +941,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const {data,error}=await admin.from("local_lab_requests")
         .select("id,student_id,student_name,course_id,course_name,status,request_note,admin_note,created_at,reviewed_at")
         .order("created_at",{ascending:false}).limit(200);
-      if(error) throw new Error(`Unable to load Local Lab requests. Apply local-lab-independent-workflow-v417.sql: ${error.message}`);
+      if(error) throw new Error(`Unable to load Local Lab assignments [${error.code||"database"}]: ${error.message}. Apply the latest Local Lab migration and reload the PostgREST schema cache.`);
       return json({success:true,requests:data||[]});
     }
     if(action==="local_lab_request_approve") {
@@ -984,15 +984,12 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
         .select("id,local_lab_request_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at,agent_id,agent_hostname")
         .order("created_at",{ascending:false}).limit(100);
       const {data,error}=await query;
-      if(error) throw new Error(`Unable to load Local Lab setup jobs. Apply supabase/local-lab-setup-v381.sql and retry: ${error.message}`);
+      if(error) throw new Error(`Unable to load Local Lab setup jobs [${error.code||"database"}]: ${error.message}. Apply the latest Local Lab migration and reload the PostgREST schema cache.`);
       return json({success:true,jobs:data||[]});
     }
     if(action==="local_setup_job_create") {
       return json({success:false,error:"This legacy deployment-based action is disabled. Approve a request in the independent Local Lab Requests workflow instead."},410);
     }
-    if(action==="runner_enrollment_create") {
-      return json({success:false,error:"Runner enrollment is student-initiated after approval of an independent Local Lab request."},410);
-    }
     if(action==="runner_enrollment_revoke") {
       stage="runner_enrollment_revoke";
       const runnerId=String(body.runner_id||"").trim(); if(!runnerId) return json({success:false,error:"Runner ID is required."},400);
@@ -1002,20 +999,20 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     }
     if(action==="runner_enrollment_create") {
       stage="runner_enrollment_create";
-      const deploymentId=String(body.deployment_id||"").trim();
-      if(!deploymentId) return json({success:false,error:"Select an approved Local Lab deployment."},400);
-      const {data:deployment,error:depError}=await admin.from("lab_deployments").select("id,student_id,student_name,course_name,status,lab_platform,student_count").eq("id",deploymentId).maybeSingle();
-      if(depError) throw new Error(`Unable to validate deployment: ${depError.message}`);
-      if(!deployment || deployment.status!=="approved" || String(deployment.lab_platform||"").toLowerCase()!=="local" || !deployment.student_id || Number(deployment.student_count||0)!==1) return json({success:false,error:"Enrollment requires an approved individual Local Lab deployment."},409);
-      const {data:job,error:jobError}=await admin.from("local_lab_setup_jobs").select("id,status").eq("deployment_id",deploymentId).in("status",["queued","claimed","running","verification"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
-      if(jobError) throw new Error(`Unable to find an active setup job: ${jobError.message}`);
-      if(!job) return json({success:false,error:"Queue the Local Lab setup before enrolling a runner."},409);
+      const requestId=String(body.local_lab_request_id||body.request_id||"").trim();
+      if(!requestId) return json({success:false,error:"Select an assigned Local Lab before enrolling the Windows runner."},400);
+      const {data:request,error:reqError}=await admin.from("local_lab_requests").select("id,student_id,course_id,status,student_name,course_name").eq("id",requestId).maybeSingle();
+      if(reqError) throw new Error(`Unable to validate Local Lab assignment: ${reqError.message}`);
+      if(!request || request.status!=="approved") return json({success:false,error:"Runner enrollment is available only after an administrator assigns the Local Lab."},409);
+      const {data:job,error:jobError}=await admin.from("local_lab_setup_jobs").select("id,status").eq("local_lab_request_id",requestId).in("status",["queued","claimed","running","verification"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
+      if(jobError) throw new Error(`Unable to find the Local Lab setup job: ${jobError.message}`);
+      if(!job) return json({success:false,error:"The Local Lab setup job is not available yet. Ask the administrator to refresh the assignment."},409);
       const code=Array.from(crypto.getRandomValues(new Uint8Array(18))).map(x=>x.toString(16).padStart(2,"0")).join("");
       const codeHash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code)))).map(x=>x.toString(16).padStart(2,"0")).join("");
       const expiresAt=new Date(Date.now()+15*60*1000).toISOString();
-      const {error:insError}=await admin.from("local_lab_runner_enrollments").insert({deployment_id:deploymentId,job_id:job.id,student_id:deployment.student_id,code_hash:codeHash,expires_at:expiresAt,created_by:user.id});
+      const {error:insError}=await admin.from("local_lab_runner_enrollments").insert({deployment_id:null,local_lab_request_id:requestId,job_id:job.id,student_id:request.student_id,code_hash:codeHash,expires_at:expiresAt,created_by:user.id});
       if(insError) throw new Error(`Unable to create runner enrollment: ${insError.message}`);
-      return json({success:true,enrollment_code:code,expires_at:expiresAt,job_id:job.id,message:"One-time enrollment code created. Share it with the learner through a trusted channel; it expires in 15 minutes and is shown only once."});
+      return json({success:true,enrollment_code:code,expires_at:expiresAt,job_id:job.id,message:"One-time Local Lab runner enrollment code created. It expires in 15 minutes and is shown only once."});
     }
     if(action==="runner_enrollment_revoke") {
       stage="runner_enrollment_revoke";
@@ -1023,23 +1020,6 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const {data,error}=await admin.from("local_lab_runners").update({revoked_at:new Date().toISOString(),status:"revoked"}).eq("id",runnerId).select("id,status").maybeSingle();
       if(error) throw new Error(`Unable to revoke runner: ${error.message}`); if(!data) return json({success:false,error:"Runner not found."},404);
       return json({success:true,runner:data,message:"Runner revoked."});
-    }
-    if(action==="runner_enrollment_create") {
-      stage="runner_enrollment_create";
-      const deploymentId=String(body.deployment_id||"").trim();
-      if(!deploymentId) return json({success:false,error:"Select an approved Local Lab deployment."},400);
-      const {data:deployment,error:depError}=await admin.from("lab_deployments").select("id,student_id,student_name,course_name,status,lab_platform,student_count").eq("id",deploymentId).maybeSingle();
-      if(depError) throw new Error(`Unable to validate deployment: ${depError.message}`);
-      if(!deployment || deployment.status!=="approved" || String(deployment.lab_platform||"").toLowerCase()!=="local" || !deployment.student_id || Number(deployment.student_count||0)!==1) return json({success:false,error:"Enrollment requires an approved individual Local Lab deployment."},409);
-      const {data:job,error:jobError}=await admin.from("local_lab_setup_jobs").select("id,status").eq("deployment_id",deploymentId).in("status",["queued","claimed","running","verification"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
-      if(jobError) throw new Error(`Unable to find an active setup job: ${jobError.message}`);
-      if(!job) return json({success:false,error:"Queue the Local Lab setup before enrolling a runner."},409);
-      const code=Array.from(crypto.getRandomValues(new Uint8Array(18))).map(x=>x.toString(16).padStart(2,"0")).join("");
-      const codeHash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code)))).map(x=>x.toString(16).padStart(2,"0")).join("");
-      const expiresAt=new Date(Date.now()+15*60*1000).toISOString();
-      const {error:insError}=await admin.from("local_lab_runner_enrollments").insert({deployment_id:deploymentId,job_id:job.id,student_id:deployment.student_id,code_hash:codeHash,expires_at:expiresAt,created_by:user.id});
-      if(insError) throw new Error(`Unable to create runner enrollment: ${insError.message}`);
-      return json({success:true,enrollment_code:code,expires_at:expiresAt,job_id:job.id,message:"One-time enrollment code created. Share it with the learner through a trusted channel; it expires in 15 minutes and is shown only once."});
     }
     if(action==="runner_enrollment_revoke") {
       stage="runner_enrollment_revoke";
