@@ -63,7 +63,7 @@ Deno.serve(async (req) => {
     if(action==="admin_list_deployments") {
       stage="admin_list_deployments";
       let deploymentResult=await admin.from("lab_deployments")
-        .select("id,deployment_type,partner_name,course_name,student_count,status,expires_at,rejection_reason,created_at,course_id,template_key")
+        .select("id,deployment_type,partner_name,course_name,student_count,student_id,student_name,status,expires_at,rejection_reason,created_at,course_id,template_key")
         .order("created_at",{ascending:false}).limit(300);
       if(deploymentResult.error && /rejection_reason|template_key|course_id/i.test(deploymentResult.error.message||"")) {
         deploymentResult=await admin.from("lab_deployments")
@@ -902,11 +902,23 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(!Number.isInteger(duration)||duration<1||duration>365) return json({success:false,error:"Total lab duration must be between 1 and 365 days."},400);
       const startAt=body.starts_at?new Date(String(body.starts_at)):new Date();
       if(Number.isNaN(startAt.getTime())) return json({success:false,error:"Invalid lab start date."},400);
+      let selectedStudentId:string|null=null;
+      let selectedStudentName:string|null=null;
+      if(body.student_id) {
+        selectedStudentId=String(body.student_id);
+        const {data:student,error:studentError}=await admin.from("profiles")
+          .select("id,full_name,name,student_name,role,status").eq("id",selectedStudentId).maybeSingle();
+        if(studentError) throw new Error(`Unable to validate selected student: ${studentError.message}`);
+        if(!student || String(student.role||"student").toLowerCase()!=="student" || String(student.status||"active").toLowerCase()!=="active")
+          return json({success:false,error:"Select an active student profile for an individual lab."},400);
+        selectedStudentName=String(student.full_name||student.name||student.student_name||"").trim()||null;
+      }
       const {data,error}=await admin.from("lab_deployments").insert({
         deployment_type:body.deployment_type,partner_name:external?String(body.partner_name).trim():null,
         external_user_emails:emails,access_model:accessModel,starts_at:startAt.toISOString(),
         trainer_name:body.trainer_name||null,batch_name:body.batch_name||null,course_id:course.id,course_name:course.name,
         template_key:labTemplate.id,toc:body.toc||null,lab_platform:labPlatform,student_count:studentCount,
+        student_id:selectedStudentId,student_name:selectedStudentName,
         duration_days:duration,status:external?"quoted":"requested",estimate,created_by:user.id,
         expires_at:new Date(startAt.getTime()+duration*86400000).toISOString()
       }).select("id,status").single();
@@ -916,7 +928,7 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       // the request. Saving a request must not claim that an email has been sent.
       const notificationStatus="deferred_until_approval";
       const notificationMessage=" Admin notification will be sent after this request is approved.";
-      return json({success:true,deployment:{...data,lab_platform:labPlatform},notification_status:notificationStatus,message:`Internal ${labPlatform} lab request saved for admin approval. ${labPlatform==="cloud"?"No VPS has been rented or provisioned.":"No cloud VPS is required for local lab setup."}`+notificationMessage});
+      return json({success:true,deployment:{...data,lab_platform:labPlatform},notification_status:notificationStatus,message:`Internal ${labPlatform} lab request saved for admin approval${selectedStudentName?` for ${selectedStudentName}`:""}. ${labPlatform==="cloud"?"No VPS has been rented or provisioned.":"Local setup configuration is saved; device-side execution requires the signed Windows setup runner."}`+notificationMessage});
     }
     if(["provision","extend","destroy"].includes(action))
       return json({success:false,error:"VPS lifecycle adapter is not installed. No infrastructure was changed. Configure and validate the provider adapter before enabling this action."},503);
