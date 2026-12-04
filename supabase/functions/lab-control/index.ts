@@ -911,6 +911,9 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const {data:course,error:courseError}=await admin.from("courses").select("id,name").eq("id",courseId).maybeSingle();
       if(courseError) throw courseError;
       if(!course) return json({success:false,error:"Selected course was not found."},404);
+      const {data:enrollment,error:enrollmentError}=await admin.from("enrollments").select("id,status").eq("student_id",studentId).eq("course_id",courseId).eq("status","active").limit(1).maybeSingle();
+      if(enrollmentError) throw enrollmentError;
+      if(!enrollment) return json({success:false,error:"This student is not actively enrolled in the selected course. Choose one of the student's active course enrollments."},409);
       const {data:existing,error:existingError}=await admin.from("local_lab_requests").select("id,status").eq("student_id",studentId).eq("course_id",courseId).in("status",["approved","pending"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
       if(existingError) throw existingError;
       if(existing?.status==="approved") return json({success:false,error:"A Local Lab is already assigned to this student for this course."},409);
