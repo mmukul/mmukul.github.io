@@ -47,7 +47,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_lab_admin_assign","local_lab_request_list","local_lab_request_approve","local_lab_request_reject","local_setup_job_list","local_setup_job_cancel","local_setup_job_delete","runner_enrollment_create","runner_enrollment_revoke"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_lab_admin_assign","local_lab_request_approve","local_lab_request_reject","local_lab_request_delete","local_setup_job_cancel","local_setup_job_delete","runner_enrollment_create","runner_enrollment_revoke"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -944,6 +944,45 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       if(error) throw new Error(`Unable to load Local Lab assignments [${error.code||"database"}]: ${error.message}. Apply the latest Local Lab migration and reload the PostgREST schema cache.`);
       return json({success:true,requests:data||[]});
     }
+    if(action==="local_lab_request_delete") {
+      stage="local_lab_request_delete";
+      const requestId=String(body.request_id||"").trim();
+      if(!requestId) return json({success:false,error:"Select a Local Lab assignment."},400);
+      const {data:reqRow,error:reqError}=await admin.from("local_lab_requests")
+        .select("id,student_name,course_name,status").eq("id",requestId).maybeSingle();
+      if(reqError) throw new Error(`Unable to load Local Lab assignment: ${reqError.message}`);
+      if(!reqRow) return json({success:false,error:"Local Lab assignment was not found. Refresh the assignments list."},404);
+
+      const {data:activeJobs,error:activeJobError}=await admin.from("local_lab_setup_jobs")
+        .select("id,status").eq("local_lab_request_id",requestId)
+        .in("status",["queued","claimed","running","verification"]);
+      if(activeJobError) throw new Error(`Unable to check active setup jobs: ${activeJobError.message}`);
+      if((activeJobs||[]).length) return json({success:false,error:"This assignment still has an active setup job. Cancel the job first, refresh setup jobs, then delete the assignment."},409);
+
+      const {data:onlineRunners,error:runnerError}=await admin.from("local_lab_runners")
+        .select("id,status").eq("local_lab_request_id",requestId).eq("status","online").is("revoked_at",null);
+      if(runnerError) throw new Error(`Unable to check connected runners: ${runnerError.message}`);
+      if((onlineRunners||[]).length) return json({success:false,error:"A Windows runner is still online for this assignment. Stop or revoke the runner before deleting the assignment."},409);
+
+      const {data:otherJobs,error:otherJobError}=await admin.from("local_lab_setup_jobs")
+        .select("id,status").eq("local_lab_request_id",requestId);
+      if(otherJobError) throw new Error(`Unable to inspect setup history: ${otherJobError.message}`);
+      const unsafe=(otherJobs||[]).filter((j:any)=>!["cancelled","failed","completed"].includes(String(j.status||"").toLowerCase()));
+      if(unsafe.length) return json({success:false,error:"The assignment has a setup job in an unrecognized state. Review the job before deleting this assignment."},409);
+
+      // Remove terminal setup history first. Runner events/enrollments tied to those jobs
+      // are cleaned by their declared foreign-key cascades; unrelated student/course data remains.
+      if((otherJobs||[]).length){
+        const ids=(otherJobs||[]).map((j:any)=>j.id);
+        const {error:deleteJobsError}=await admin.from("local_lab_setup_jobs").delete().in("id",ids);
+        if(deleteJobsError) throw new Error(`Unable to remove stale setup history: ${deleteJobsError.message}`);
+      }
+      const {data:deleted,error:deleteError}=await admin.from("local_lab_requests")
+        .delete().eq("id",requestId).select("id").maybeSingle();
+      if(deleteError) throw new Error(`Unable to delete Local Lab assignment: ${deleteError.message}`);
+      if(!deleted) return json({success:false,error:"Assignment was not deleted. Refresh and try again."},409);
+      return json({success:true,request_id:requestId,message:"Stale Local Lab assignment and its terminal setup history were deleted. Student enrollment and Cloud Lab resources were preserved."});
+    }
     if(action==="local_lab_request_approve") {
       stage="local_lab_request_approve";
       const requestId=String(body.request_id||"").trim();
@@ -980,12 +1019,15 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
     }
     if(action==="local_setup_job_list") {
       stage="local_setup_job_list";
-      let query=admin.from("local_lab_setup_jobs")
-        .select("id,local_lab_request_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at,agent_id,agent_hostname")
-        .order("created_at",{ascending:false}).limit(100);
-      const {data,error}=await query;
-      if(error) throw new Error(`Unable to load Local Lab setup jobs [${error.code||"database"}]: ${error.message}. Apply the latest Local Lab migration and reload the PostgREST schema cache.`);
-      return json({success:true,jobs:data||[]});
+      const fullColumns="id,local_lab_request_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at,agent_id,agent_hostname";
+      let result=await admin.from("local_lab_setup_jobs").select(fullColumns).order("created_at",{ascending:false}).limit(100);
+      if(result.error && /agent_id|agent_hostname|column .* does not exist|schema cache/i.test(result.error.message||"")){
+        result=await admin.from("local_lab_setup_jobs")
+          .select("id,local_lab_request_id,student_id,student_name,course_id,course_name,status,progress,message,created_at,updated_at")
+          .order("created_at",{ascending:false}).limit(100);
+      }
+      if(result.error) throw new Error(`Unable to load Local Lab setup jobs [${result.error.code||"database"}]: ${result.error.message}. Verify Local Lab migrations and refresh the PostgREST schema cache.`);
+      return json({success:true,jobs:result.data||[]});
     }
     if(action==="local_setup_job_create") {
       return json({success:false,error:"This legacy deployment-based action is disabled. Approve a request in the independent Local Lab Requests workflow instead."},410);
