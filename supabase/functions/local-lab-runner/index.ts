@@ -34,12 +34,17 @@ Deno.serve(async req=>{
    const {data:requests,error:requestError}=await db.from("local_lab_requests").select("id,status,admin_note,created_at,updated_at").eq("student_id",studentId).eq("course_id",courseId).order("created_at",{ascending:false}).limit(1);
    if(requestError)throw requestError;
    const request= requests?.[0] || null;
-   let job=null;
+   let job=null,runner=null;
    if(request?.status==="approved"){
     const {data:jobs,error:jobError}=await db.from("local_lab_setup_jobs").select("id,status,progress,message,agent_hostname,updated_at,course_name").eq("local_lab_request_id",request.id).order("created_at",{ascending:false}).limit(1);
     if(jobError)throw jobError;job=jobs?.[0]||null;
+    if(job?.id){
+     const {data:runnerRow,error:runnerError}=await db.from("local_lab_runners").select("id,hostname,runner_version,status,last_seen_at,revoked_at").eq("job_id",job.id).eq("student_id",studentId).order("last_seen_at",{ascending:false}).limit(1).maybeSingle();
+     if(runnerError)throw runnerError;
+     if(runnerRow){const seenAt=runnerRow.last_seen_at?Date.parse(runnerRow.last_seen_at):0;const online=!runnerRow.revoked_at&&runnerRow.status!=="revoked"&&seenAt>0&&(Date.now()-seenAt)<=90000;runner={registered:true,online,last_seen_at:runnerRow.last_seen_at,hostname:runnerRow.hostname,runner_version:runnerRow.runner_version};}
+    }
    }
-   return json({success:true,request,job});
+   return json({success:true,request,job,runner});
   }
   // Student requests an independent Local Lab; no Cloud deployment record is created or consulted.
   if(action==="student_local_request_create"){
