@@ -47,7 +47,7 @@ Deno.serve(async (req) => {
 
     // Supabase Auth getUser() above validates the access token. Read its signed AAL
     // claim and require aal2 for administrative mutations; never trust a client body flag.
-    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_lab_admin_assign","local_lab_request_list","local_lab_request_approve","local_lab_request_reject","local_setup_job_list","local_setup_job_cancel","runner_enrollment_create","runner_enrollment_revoke"]);
+    const adminWriteActions=new Set(["request","approve","reject","reopen","retry_approval_email","extend","delete","destroy","workspace_update","workspace_delete","save_provider_config","save_cost_profile","e2e_create_workspace_node","e2e_workspace_action","e2e_sync_workspace_node","preflight_run","preflight_host_request","preflight_host_retry","local_lab_admin_assign","local_lab_request_list","local_lab_request_approve","local_lab_request_reject","local_setup_job_list","local_setup_job_cancel","local_setup_job_delete","runner_enrollment_create","runner_enrollment_revoke"]);
     if(profile?.role==="admin" && adminWriteActions.has(action)) {
       try {
         const payloadPart=token.split(".")[1];
@@ -1027,6 +1027,19 @@ Thank you for choosing NextGen DevSecOps AI. We look forward to supporting your 
       const {data,error}=await admin.from("local_lab_runners").update({revoked_at:new Date().toISOString(),status:"revoked"}).eq("id",runnerId).select("id,status").maybeSingle();
       if(error) throw new Error(`Unable to revoke runner: ${error.message}`); if(!data) return json({success:false,error:"Runner not found."},404);
       return json({success:true,runner:data,message:"Runner revoked."});
+    }
+    if(action==="local_setup_job_delete") {
+      stage="local_setup_job_delete";
+      const jobId=String(body.job_id||"").trim();
+      if(!jobId) return json({success:false,error:"Select a Local Lab setup job."},400);
+      const {data:job,error}=await admin.from("local_lab_setup_jobs")
+        .delete()
+        .eq("id",jobId)
+        .in("status",["cancelled","failed","completed"])
+        .select("id,status").maybeSingle();
+      if(error) throw new Error(`Unable to delete stale Local Lab setup job: ${error.message}`);
+      if(!job) return json({success:false,error:"Only completed, failed or cancelled Local Lab jobs can be deleted. Active jobs must be cancelled first."},409);
+      return json({success:true,job,message:"Stale Local Lab job record deleted. The assignment and runner registration were preserved."});
     }
     if(action==="local_setup_job_cancel") {
       stage="local_setup_job_cancel";
