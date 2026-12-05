@@ -134,7 +134,7 @@ Deno.serve(async req=>{
      message:"Your computer is connected. Installation remains queued until the verified Local Lab executor is deployed and enabled."});
    }
    const {data:claimed,error:claimError}=await db.rpc("claim_local_lab_setup_job_v436",{
-    p_runner_id:r.id,p_device_id:r.device_id,p_lease_seconds:180
+    p_runner_id:r.id,p_device_id:r.device_id,p_lease_seconds:600
    });
    if(claimError)throw claimError;
    const lease=Array.isArray(claimed)?claimed[0]:null;
@@ -179,9 +179,12 @@ Deno.serve(async req=>{
    const pemBody=privatePem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\\s/g,"");
    const privateBytes=Uint8Array.from(atob(pemBody),c=>c.charCodeAt(0));
    const signingKey=await crypto.subtle.importKey("pkcs8",privateBytes,{name:"RSA-PSS",hash:"SHA-256"},false,["sign"]);
-   const payloadBytes=new TextEncoder().encode(JSON.stringify(payload));
+   const payloadJson=JSON.stringify(payload);
+   const payloadBytes=new TextEncoder().encode(payloadJson);
    const signature=await crypto.subtle.sign({name:"RSA-PSS",saltLength:32},signingKey,payloadBytes);
-   return json({success:true,payload,signature:hex(signature),signature_algorithm:"RSA-PSS-SHA256"});
+   // Return the exact signed UTF-8 JSON string. The Windows runner verifies these
+   // exact bytes instead of re-serializing an object with PowerShell-specific rules.
+   return json({success:true,payload_json:payloadJson,signature:hex(signature),signature_algorithm:"RSA-PSS-SHA256"});
   }
   if(action==="lease_update"){
    const jobId=String(b.job_id||"").trim();
@@ -196,7 +199,7 @@ Deno.serve(async req=>{
     p_progress:mode==="update"?Math.max(0,Math.min(100,Number(b.progress)||0)):null,
     p_message:mode==="update"?String(b.message||"Runner update").replace(/[\\r\\n\\t]+/g," ").slice(0,400):null,
     p_step:mode==="update"?String(b.step||"").slice(0,80):null,
-    p_lease_seconds:180
+    p_lease_seconds:600
    });
    if(error)throw error;
    const job=Array.isArray(rows)?rows[0]:null;
