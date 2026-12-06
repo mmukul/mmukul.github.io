@@ -1,0 +1,326 @@
+// NextGen Local Lab Runner API v319. Runner tokens are random, hashed server-side, and revocable.
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"content-type,authorization,apikey,x-client-info,x-runner-token","Access-Control-Allow-Methods":"POST,OPTIONS"};
+const json=(v:unknown,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{...cors,"Content-Type":"application/json"}});
+const hex=(b:ArrayBuffer)=>Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,"0")).join("");
+const hash=async(v:string)=>hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(v)));
+const errorInfo=(e:unknown)=>{
+ const x=e as any;
+ return {
+  error:String(x?.message||x?.error_description||x?.details||"Unexpected Local Lab database or service error"),
+  code:x?.code?String(x.code):undefined,
+  details:x?.details?String(x.details):undefined,
+  hint:x?.hint?String(x.hint):undefined
+ };
+};
+Deno.serve(async req=>{
+ if(req.method==="OPTIONS")return new Response("ok",{headers:cors}); if(req.method!=="POST")return json({success:false,error:"POST required"},405);
+ const url=Deno.env.get("SUPABASE_URL")||"",key=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")||"";if(!url||!key)return json({success:false,error:"Server configuration missing"},503);
+ const db=createClient(url,key,{auth:{persistSession:false}});
+ try{
+  const b=await req.json(),action=String(b.action||"");
+  // Student-facing status: derive identity from the verified Supabase access token.
+  if(action==="student_status"){
+   const authHeader=req.headers.get("authorization")||"";const accessToken=authHeader.replace(/^Bearer\s+/i,"").trim();
+   const publishableKey=req.headers.get("apikey")||Deno.env.get("SUPABASE_ANON_KEY")||Deno.env.get("SUPABASE_PUBLISHABLE_KEY")||"";
+   if(!accessToken||!publishableKey)return json({success:false,error:"Please sign in to the Student Portal."},401);
+   const authClient=createClient(url,publishableKey,{auth:{persistSession:false,autoRefreshToken:false}});
+   const {data:authData,error:authError}=await authClient.auth.getUser(accessToken);
+   if(authError||!authData?.user)return json({success:false,error:"Student session could not be verified."},401);
+   const studentId=authData.user.id;const courseId=String(b.course_id||"").trim();
+   if(!courseId)return json({success:false,error:"Course reference is required."},400);
+   const {data:profile,error:profileError}=await db.from("profiles").select("id,role,status").eq("id",studentId).maybeSingle();
+   if(profileError)throw profileError;if(!profile||profile.role!=="student"||profile.status!=="active")return json({success:false,error:"An active student account is required."},403);
+   const {data:requests,error:requestError}=await db.from("local_lab_requests").select("id,status,admin_note,created_at,updated_at").eq("student_id",studentId).eq("course_id",courseId).order("created_at",{ascending:false}).limit(1);
+   if(requestError)throw requestError;
+   const request= requests?.[0] || null;
+   let job=null,runner=null,activation=null,consent=null;
+   if(request?.status==="approved"){
+    // Ensure approved legacy assignments also receive exactly one queued job.
+    // The SQL function serializes concurrent refreshes and never restarts terminal jobs.
+    const {data:activationData,error:activationError}=await db.rpc("ensure_local_lab_setup_job_v451",{p_request_id:request.id});
+    if(activationError)throw activationError;
+    activation=activationData||null;
+    const {data:jobs,error:jobError}=await db.from("local_lab_setup_jobs").select("id,status,progress,message,agent_hostname,updated_at,course_name").eq("local_lab_request_id",request.id).order("created_at",{ascending:false}).limit(1);
+    if(jobError)throw jobError;job=jobs?.[0]||null;
+    if(job?.id){
+     const {data:runnerRow,error:runnerError}=await db.from("local_lab_runners").select("id,hostname,runner_version,status,last_seen_at,revoked_at,preflight_report,preflight_checked_at").eq("job_id",job.id).eq("student_id",studentId).order("last_seen_at",{ascending:false}).limit(1).maybeSingle();
+     if(runnerError)throw runnerError;
+     if(runnerRow){const seenAt=runnerRow.last_seen_at?Date.parse(runnerRow.last_seen_at):0;const online=!runnerRow.revoked_at&&runnerRow.status!=="revoked"&&seenAt>0&&(Date.now()-seenAt)<=90000;runner={registered:true,online,last_seen_at:runnerRow.last_seen_at,hostname:runnerRow.hostname,runner_version:runnerRow.runner_version,preflight_report:runnerRow.preflight_report||null,preflight_checked_at:runnerRow.preflight_checked_at||null};}
+    }
+    if(job?.id){const {data:consentRow,error:consentError}=await db.from("local_lab_install_consents").select("consented_at,consent_version").eq("setup_job_id",job.id).eq("student_id",studentId).maybeSingle();if(consentError)throw consentError;consent=consentRow||null;}
+   }
+   return json({success:true,request,job,runner,activation,consent});
+  }
+  // Student requests an independent Local Lab; no Cloud deployment record is created or consulted.
+  if(action==="student_local_request_create"){
+   const authHeader=req.headers.get("authorization")||"";
+   const accessToken=authHeader.replace(/^Bearer\s+/i,"").trim();
+   const publishableKey=req.headers.get("apikey")||Deno.env.get("SUPABASE_ANON_KEY")||Deno.env.get("SUPABASE_PUBLISHABLE_KEY")||"";
+   if(!accessToken||!publishableKey)return json({success:false,error:"Please sign in to the Student Portal and try again."},401);
+   const authClient=createClient(url,publishableKey,{auth:{persistSession:false,autoRefreshToken:false}});
+   const {data:authData,error:authError}=await authClient.auth.getUser(accessToken);
+   if(authError||!authData?.user)return json({success:false,error:"Your student session could not be verified. Sign in again and retry."},401);
+   const studentId=authData.user.id,courseId=String(b.course_id||"").trim();
+   if(!courseId)return json({success:false,error:"The assigned course could not be identified."},400);
+   const {data:profile,error:profileError}=await db.from("profiles").select("id,role,status,full_name").eq("id",studentId).maybeSingle();
+   if(profileError)throw profileError;
+   if(!profile||profile.role!=="student"||profile.status!=="active")return json({success:false,error:"An active student account is required."},403);
+   const {data:enrollment,error:enrollmentError}=await db.from("enrollments").select("id").eq("student_id",studentId).eq("course_id",courseId).eq("status","active").limit(1).maybeSingle();
+   if(enrollmentError)throw enrollmentError;
+   if(!enrollment)return json({success:false,error:"You need an active course enrollment to request this Local Lab."},403);
+   const {data:course,error:courseError}=await db.from("courses").select("id,name").eq("id",courseId).maybeSingle();
+   if(courseError)throw courseError;if(!course)return json({success:false,error:"Course was not found."},404);
+   const {data:existing,error:existingError}=await db.from("local_lab_requests").select("id,status").eq("student_id",studentId).eq("course_id",courseId).in("status",["pending","approved"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
+   if(existingError)throw existingError;
+   if(existing)return json({success:true,request:existing,message:existing.status==="approved"?"Your Local Lab request is approved. You can enroll your computer.":"Your Local Lab request is already awaiting trainer approval."});
+   const {data:created,error:createError}=await db.from("local_lab_requests").insert({student_id:studentId,course_id:courseId,student_name:profile.full_name||authData.user.email||"Student",course_name:course.name,status:"pending"}).select("id,status,created_at").single();
+   if(createError)throw createError;
+   return json({success:true,request:created,message:"Your Local Lab request has been sent to your trainer for approval."},201);
+  }
+  // Explicit student consent is recorded against the approved setup job; it never enables execution.
+  if(action==="student_install_consent"){
+   const authHeader=req.headers.get("authorization")||"";const accessToken=authHeader.replace(/^Bearer\s+/i,"").trim();
+   const publishableKey=req.headers.get("apikey")||Deno.env.get("SUPABASE_ANON_KEY")||Deno.env.get("SUPABASE_PUBLISHABLE_KEY")||"";
+   if(!accessToken||!publishableKey)return json({success:false,error:"Please sign in to the Student Portal."},401);
+   const authClient=createClient(url,publishableKey,{auth:{persistSession:false,autoRefreshToken:false}});
+   const {data:authData,error:authError}=await authClient.auth.getUser(accessToken);
+   if(authError||!authData?.user)return json({success:false,error:"Student session could not be verified."},401);
+   const studentId=authData.user.id,courseId=String(b.course_id||"").trim();if(!courseId||b.consent!==true)return json({success:false,error:"A course reference and explicit consent are required."},400);
+   const {data:request,error:requestError}=await db.from("local_lab_requests").select("id,status").eq("student_id",studentId).eq("course_id",courseId).eq("status","approved").order("created_at",{ascending:false}).limit(1).maybeSingle();
+   if(requestError)throw requestError;if(!request)return json({success:false,error:"An approved Local Lab assignment is required."},409);
+   const {data:job,error:jobError}=await db.from("local_lab_setup_jobs").select("id,status").eq("local_lab_request_id",request.id).eq("student_id",studentId).in("status",["queued","claimed","running","verification"]).order("created_at",{ascending:false}).limit(1).maybeSingle();
+   if(jobError)throw jobError;if(!job)return json({success:false,error:"No active Local Lab installation job is available."},409);
+   const {data:consent,error:consentError}=await db.from("local_lab_install_consents").upsert({local_lab_request_id:request.id,setup_job_id:job.id,student_id:studentId,consent_version:"v319"},{onConflict:"setup_job_id,student_id"}).select("consented_at,consent_version").single();
+   if(consentError)throw consentError;return json({success:true,consent,message:"Your consent has been recorded. Installation remains paused until executor validation is complete."});
+  }
+  // Student-initiated enrollment: validate the caller's Supabase access token,
+  // then create a short-lived code only for that student's approved Local Lab job.
+  if(action==="student_enrollment_create"){
+   const authHeader=req.headers.get("authorization")||"";
+   const accessToken=authHeader.replace(/^Bearer\s+/i,"").trim();
+   const publishableKey=req.headers.get("apikey")||Deno.env.get("SUPABASE_ANON_KEY")||Deno.env.get("SUPABASE_PUBLISHABLE_KEY")||"";
+   if(!accessToken||!publishableKey)return json({success:false,error:"Please sign in to the Student Portal and try again."},401);
+   const authClient=createClient(url,publishableKey,{auth:{persistSession:false,autoRefreshToken:false}});
+   const {data:authData,error:authError}=await authClient.auth.getUser(accessToken);
+   if(authError||!authData?.user)return json({success:false,error:"Your student session could not be verified. Sign in again and retry."},401);
+   const studentId=authData.user.id;
+   const {data:profile,error:profileError}=await db.from("profiles").select("id,role,status").eq("id",studentId).maybeSingle();
+   if(profileError)throw profileError;
+   if(!profile||profile.role!=="student"||profile.status!=="active")return json({success:false,error:"An active student account is required."},403);
+   const courseId=String(b.course_id||"").trim();
+   if(!courseId)return json({success:false,error:"The assigned course could not be identified. Contact your trainer."},400);
+   const {data:request,error:requestError}=await db.from("local_lab_requests").select("id,status").eq("student_id",studentId).eq("course_id",courseId).order("created_at",{ascending:false}).limit(1).maybeSingle();
+   if(requestError)throw requestError;
+   if(!request)return json({success:false,error:"Please submit a Local Lab request from your training card first."},404);
+   if(request.status!=="approved")return json({success:false,error:request.status==="pending"?"Your Local Lab request is awaiting trainer approval.":"Your Local Lab request was not approved. Contact your trainer if you need help."},409);
+   const {data:jobs,error:jobError}=await db.from("local_lab_setup_jobs").select("id,local_lab_request_id,student_id,course_id,course_name,status").eq("local_lab_request_id",request.id).eq("student_id",studentId).in("status",["queued","claimed","running","verification"]).order("created_at",{ascending:false}).limit(1);
+   if(jobError)throw jobError;
+   const job=jobs?.[0];
+   if(!job)return json({success:false,error:"Your request is approved, but the local setup job is not ready. Please refresh or contact your trainer."},409);
+   const code=Array.from(crypto.getRandomValues(new Uint8Array(18))).map(x=>x.toString(16).padStart(2,"0")).join("");
+   const codeHash=await hash(code);const expiresAt=new Date(Date.now()+15*60*1000).toISOString();
+   const {error:insertError}=await db.from("local_lab_runner_enrollments").insert({deployment_id:null,local_lab_request_id:request.id,job_id:job.id,student_id:studentId,code_hash:codeHash,expires_at:expiresAt,created_by:studentId});
+   if(insertError)throw insertError;
+   return json({success:true,enrollment_code:code,expires_at:expiresAt,course_name:job.course_name,job_id:job.id,message:"Your one-time Windows enrollment code is ready."});
+  }
+  if(action==="redeem"){
+   const code=String(b.enrollment_code||"");if(!/^[a-f0-9]{36}$/.test(code))return json({success:false,error:"Invalid enrollment code"},400);
+   const {data:e,error}=await db.from("local_lab_runner_enrollments").select("id,deployment_id,local_lab_request_id,job_id,student_id,expires_at,redeemed_at").eq("code_hash",await hash(code)).maybeSingle();
+   if(error)throw error;if(!e||e.redeemed_at||Date.parse(e.expires_at)<Date.now())return json({success:false,error:"Enrollment code is invalid, expired or already used"},409);
+   const token=Array.from(crypto.getRandomValues(new Uint8Array(32))).map(x=>x.toString(16).padStart(2,"0")).join("");
+   const device=String(b.device_id||"");if(!/^[A-Za-z0-9._:-]{8,120}$/.test(device))return json({success:false,error:"Invalid device ID"},400);
+   const {data:existing,error:existingError}=await db.from("local_lab_runners").select("id,student_id,job_id,deployment_id").eq("device_id",device).maybeSingle();if(existingError)throw existingError;
+   if(existing && (existing.student_id!==e.student_id || existing.job_id!==e.job_id))return json({success:false,error:"This computer is already registered to a different student or Local Lab request. Ask an administrator to review the device registration."},409);
+   let r:any;let insertError:any=null;
+   const runnerValues={deployment_id:null,local_lab_request_id:e.local_lab_request_id,job_id:e.job_id,student_id:e.student_id,device_id:device,hostname:String(b.hostname||"").slice(0,120),os_version:String(b.os_version||"").slice(0,120),runner_version:String(b.runner_version||"v319").slice(0,40),token_hash:await hash(token),status:"online",revoked_at:null,last_seen_at:new Date().toISOString()};
+   if(existing){const updated=await db.from("local_lab_runners").update(runnerValues).eq("id",existing.id).select("id,local_lab_request_id,job_id").single();r=updated.data;insertError=updated.error;}
+   else {const inserted=await db.from("local_lab_runners").insert(runnerValues).select("id,local_lab_request_id,job_id").single();r=inserted.data;insertError=inserted.error;}
+   if(insertError)throw insertError;
+   const {error:usedError}=await db.from("local_lab_runner_enrollments").update({redeemed_at:new Date().toISOString()}).eq("id",e.id).is("redeemed_at",null);if(usedError){await db.from("local_lab_runners").delete().eq("id",r.id);throw usedError;}
+   return json({success:true,runner_id:r.id,runner_token:token,job_id:r.job_id,message:"Device enrolled. Store the token securely; it is shown once."});
+  }
+  const supplied=req.headers.get("x-runner-token")||"";if(supplied.length<40)return json({success:false,error:"Runner authentication required"},401);
+  const {data:r,error:authError}=await db.from("local_lab_runners").select("id,deployment_id,job_id,student_id,device_id,status,revoked_at,preflight_report,preflight_checked_at").eq("token_hash",await hash(supplied)).maybeSingle();
+  if(authError)throw authError;if(!r||r.status==="revoked"||r.revoked_at)return json({success:false,error:"Runner token revoked or invalid"},401);
+  const now=new Date().toISOString();
+  if(action==="heartbeat"){
+   const virtualBoxInstalled=typeof b.virtualbox_installed==="boolean"?b.virtualbox_installed:null;
+   const preflight=b.preflight_report&&typeof b.preflight_report==="object"?b.preflight_report:null;
+   const safePreflight=preflight?{schema_version:1,checked_at:String(preflight.checked_at||now).slice(0,40),hostname:String(preflight.hostname||"").slice(0,120),windows_caption:String(preflight.windows_caption||"").slice(0,120),windows_version:String(preflight.windows_version||"").slice(0,40),architecture:String(preflight.architecture||"").slice(0,20),ram_gb:Math.max(0,Math.min(4096,Number(preflight.ram_gb)||0)),available_ram_gb:Math.max(0,Math.min(4096,Number(preflight.available_ram_gb)||0)),cpu_count:Math.max(0,Math.min(1024,Number(preflight.cpu_count)||0)),free_disk_gb:Math.max(0,Math.min(100000,Number(preflight.free_disk_gb)||0)),virtualization_enabled:typeof preflight.virtualization_enabled==="boolean"?preflight.virtualization_enabled:null,virtualbox_installed:!!preflight.virtualbox_installed,virtualbox_version:String(preflight.virtualbox_version||"").slice(0,80),virtualbox_vm_engine_test:typeof preflight.virtualbox_vm_engine_test==="boolean"?preflight.virtualbox_vm_engine_test:null,virtualbox_vm_engine_detail:String(preflight.virtualbox_vm_engine_detail||"").slice(0,500),vagrant_installed:!!preflight.vagrant_installed,vagrant_version:String(preflight.vagrant_version||"").slice(0,80),network_https:!!preflight.network_https,passed:!!preflight.passed,checks:Array.isArray(preflight.checks)?preflight.checks.slice(0,12).map((c:any)=>({name:String(c.name||"").slice(0,80),passed:!!c.passed,detail:String(c.detail||"").slice(0,160)})):[]}:null;
+   const runnerUpdate:any={status:"online",last_seen_at:now,hostname:String(b.hostname||"").slice(0,120),runner_version:String(b.runner_version||"unknown").slice(0,40),virtualbox_installed:virtualBoxInstalled,virtualbox_version:b.virtualbox_version?String(b.virtualbox_version).slice(0,80):null,virtualbox_path:b.virtualbox_path?String(b.virtualbox_path).slice(0,500):null,virtualbox_detection:b.virtualbox_detection?String(b.virtualbox_detection).slice(0,60):null,virtualbox_checked_at:now};
+   if(safePreflight){runnerUpdate.preflight_report=safePreflight;runnerUpdate.preflight_checked_at=now;}
+   const {error}=await db.from("local_lab_runners").update(runnerUpdate).eq("id",r.id);if(error)throw error;
+   if(r.job_id){
+    const {error:jobUpdateError}=await db.from("local_lab_setup_jobs")
+     .update({agent_id:r.device_id,agent_hostname:String(b.hostname||"").slice(0,120),agent_version:String(b.runner_version||"unknown").slice(0,40),updated_at:now})
+     .eq("id",r.job_id).eq("student_id",r.student_id).in("status",["queued","claimed","running","verification"]);
+    if(jobUpdateError)throw jobUpdateError;
+   }
+   return json({success:true,status:"online",runner_id:r.id});
+  }
+  if(action==="claim"){
+   // Keep jobs queued until both the signed executor and its lease-aware runner are deployed.
+   // Merely enabling the legacy installer flag must never strand a learner job.
+   const installerEnabled=Deno.env.get("LOCAL_LAB_INSTALLER_ENABLED")==="true";
+   const executorReady=Deno.env.get("LOCAL_LAB_EXECUTOR_V1_READY")==="true";
+   // Fail closed before claiming a job: flags alone are not proof that the
+   // signed guest manifest and the current Windows host are provisionable.
+   const preflight=r.preflight_report&&typeof r.preflight_report==="object"?r.preflight_report:null;
+   const preflightAt=r.preflight_checked_at?Date.parse(r.preflight_checked_at):0;
+   const preflightFresh=preflightAt>0&&(Date.now()-preflightAt)<=15*60*1000;
+   const hostReady=!!preflight&&preflightFresh&&preflight.passed===true&&preflight.virtualbox_installed===true&&preflight.virtualbox_vm_engine_test===true;
+   let manifestReady=false;
+   let manifestBlocker="Signed guest manifest is not configured.";
+   const privatePem=Deno.env.get("LOCAL_LAB_MANIFEST_SIGNING_PRIVATE_KEY")||"";
+   const templateRaw=Deno.env.get("LOCAL_LAB_INSTALL_MANIFEST_JSON")||"";
+   if(privatePem&&templateRaw){
+    try{
+     const candidate=JSON.parse(templateRaw);
+     const isoUrl=new URL(String(candidate?.guest_vm?.provisioning_iso_url||""));
+     const isoHash=String(candidate?.guest_vm?.provisioning_iso_sha256||"");
+     const profileName=String(candidate?.schema_version||"");
+     const pemBody=privatePem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g,"");
+     const privateBytes=Uint8Array.from(atob(pemBody),c=>c.charCodeAt(0));
+     await crypto.subtle.importKey("pkcs8",privateBytes,{name:"RSA-PSS",hash:"SHA-256"},false,["sign"]);
+     const packagesValid=candidate.packages.every((p:any)=>p&&String(p.type||"msi")==="msi"&&
+      /^\{[0-9a-f-]{36}\}$/i.test(String(p.product_code||""))&&/^https:\/\//i.test(String(p.url||""))&&/^[a-f0-9]{64}$/i.test(String(p.sha256||"")));
+     manifestReady=profileName==="1"&&Array.isArray(candidate.packages)&&candidate.packages.length<=10&&packagesValid&&
+      isoUrl.protocol==="https:"&&!/REPLACE|YOUR[-_ ]HOST|EXAMPLE/i.test(isoUrl.hostname+isoUrl.pathname)&&/^[a-f0-9]{64}$/i.test(isoHash);
+     if(!manifestReady)manifestBlocker="Manifest must contain schema_version 1, approved packages, a real HTTPS unattended ISO URL and a 64-character SHA-256 checksum.";
+    }catch{manifestBlocker="Manifest JSON or unattended ISO URL is invalid.";}
+   }
+   const executorPrerequisites=installerEnabled&&executorReady&&!!privatePem&&manifestReady&&hostReady;
+   if(!executorPrerequisites){
+    let queuedJob=null;
+    if(r.job_id){
+     const {data:queued,error:queuedError}=await db.from("local_lab_setup_jobs")
+      .select("id,local_lab_request_id,status,student_id,course_id,course_name,created_at")
+      .eq("id",r.job_id).eq("student_id",r.student_id).eq("status","queued").maybeSingle();
+     if(queuedError)throw queuedError;
+     if(queued){
+      const {data:approvedRequest,error:approvedError}=await db.from("local_lab_requests").select("id")
+       .eq("id",queued.local_lab_request_id).eq("student_id",r.student_id).eq("course_id",queued.course_id).eq("status","approved").maybeSingle();
+      if(approvedError)throw approvedError;
+      if(approvedRequest)queuedJob=queued;
+     }
+    }
+    return json({success:true,job:null,queued_job:queuedJob,execution_enabled:false,virtualbox_required:!Boolean(b.virtualbox_installed),
+     readiness:{installer_enabled:installerEnabled,executor_ready:executorReady,signing_key_configured:!!privatePem,manifest_ready:manifestReady,host_preflight_ready:hostReady,host_preflight_fresh:preflightFresh},
+     message:queuedJob?"Your approved Local Lab installation job is queued. Execution is paused until all executor prerequisites are validated.":"Your computer is connected. Waiting for an approved Local Lab setup job.",
+     blocked_reasons:[...(!installerEnabled?["LOCAL_LAB_INSTALLER_ENABLED is not true."]:[]),...(!executorReady?["LOCAL_LAB_EXECUTOR_V1_READY is not true."]:[]),...(!privatePem?["Manifest signing private key is not configured."]:[]),...(!manifestReady?[manifestBlocker]:[]),...(!hostReady?["A fresh successful Windows preflight with VirtualBox VM startup validation is required."]:[])]});
+   }
+   const {data:claimed,error:claimError}=await db.rpc("claim_local_lab_setup_job_v436",{
+    p_runner_id:r.id,p_device_id:r.device_id,p_lease_seconds:600
+   });
+   if(claimError)throw claimError;
+   const lease=Array.isArray(claimed)?claimed[0]:null;
+   if(!lease)return json({success:true,job:null,execution_enabled:true,message:"No eligible Local Lab setup job is currently available."});
+   return json({success:true,execution_enabled:true,job:{
+    id:lease.job_id,request_id:lease.request_id,student_id:lease.student_id,course_id:lease.course_id,
+    course_name:lease.course_name,attempt_count:lease.attempt_count,lease_token:lease.lease_token,
+    lease_expires_at:lease.lease_expires_at
+   },message:"A Local Lab setup job was securely leased to this runner."});
+  }
+  if(action==="manifest"){
+   const jobId=String(b.job_id||"").trim(),leaseToken=String(b.lease_token||"");
+   if(!/^[0-9a-f-]{36}$/i.test(jobId)||!/^[0-9a-f]{64}$/.test(leaseToken))
+    return json({success:false,error:"A valid job ID and lease token are required."},400);
+   const {data:job,error:jobError}=await db.from("local_lab_setup_jobs")
+    .select("id,local_lab_request_id,student_id,course_id,course_name,status,claimed_by_runner_id,lease_token_hash,lease_expires_at")
+    .eq("id",jobId).eq("claimed_by_runner_id",r.id).maybeSingle();
+   if(jobError)throw jobError;
+   if(!job||job.status!=="claimed"&&job.status!=="running"||job.lease_expires_at===null||
+      Date.parse(job.lease_expires_at)<=Date.now()||job.lease_token_hash!==await hash(leaseToken))
+    return json({success:false,error:"This runner does not hold an active lease for the requested job."},409);
+   const {data:consent,error:consentError}=await db.from("local_lab_install_consents")
+    .select("id").eq("setup_job_id",job.id).eq("student_id",job.student_id).maybeSingle();
+   if(consentError)throw consentError;
+   if(!consent)return json({success:false,error:"Student installation consent is required before an installer manifest can be issued."},403);
+
+   const privatePem=Deno.env.get("LOCAL_LAB_MANIFEST_SIGNING_PRIVATE_KEY")||"";
+   const templateRaw=Deno.env.get("LOCAL_LAB_INSTALL_MANIFEST_JSON")||"";
+   if(!privatePem||!templateRaw)return json({success:false,error:"The signed installer manifest is not configured yet. Your setup remains safely queued."},503);
+   let template:any;
+   try{template=JSON.parse(templateRaw);}catch{return json({success:false,error:"The installer manifest configuration is not valid JSON."},503);}
+   if(template.schema_version!=="1"||!Array.isArray(template.packages)||template.packages.length>10||!template.guest_vm)
+    return json({success:false,error:"The installer manifest must contain schema_version 1, a guest_vm definition and no more than 10 approved Windows prerequisite packages."},503);
+   const guest=template.guest_vm;
+   const isoUrl=String(guest.provisioning_iso_url||"");
+   const isoHash=String(guest.provisioning_iso_sha256||"");
+   let parsedIso:URL;
+   try{parsedIso=new URL(isoUrl);}catch{return json({success:false,error:"The Rocky Linux unattended provisioning ISO URL is invalid."},503);}
+   const courseKey=String(job.course_name||"").toLowerCase().replace(/[^a-z0-9]+/g,"_").replace(/^_+|_+$/g,"");
+   const courseSizing:Record<string,{cpus:number;ram_gb:number;disk_gb:number}>={
+    devops:{cpus:2,ram_gb:4,disk_gb:20},
+    devsecops_practitioner:{cpus:2,ram_gb:6,disk_gb:25},
+    advanced_devsecops:{cpus:4,ram_gb:8,disk_gb:30},
+    genai_llm_practitioner:{cpus:4,ram_gb:8,disk_gb:30},
+    ai_powered_devsecops:{cpus:4,ram_gb:8,disk_gb:30}
+   };
+   const normalizedCourseKey=courseKey.includes("ai_powered")?"ai_powered_devsecops":courseKey.includes("genai")||courseKey.includes("llm")?"genai_llm_practitioner":courseKey.includes("advanced")&&courseKey.includes("devsecops")?"advanced_devsecops":courseKey.includes("devsecops")?"devsecops_practitioner":courseKey.startsWith("devops")?"devops":courseKey;
+   const sizing=courseSizing[normalizedCourseKey];
+   if(parsedIso.protocol!=="https:"||! /^[a-f0-9]{64}$/i.test(isoHash)||!sizing)
+    return json({success:false,error:"guest_vm requires an HTTPS provisioning ISO with SHA-256 and a recognized course resource profile."},503);
+   const guestVm={provisioning_iso_url:isoUrl,provisioning_iso_sha256:isoHash.toLowerCase(),...sizing,os_type:"RedHat_64"};
+   const packages=template.packages.map((p:any)=>{
+    const product=String(p.product_code||"");
+    if(!/^\{[0-9a-f-]{36}\}$/i.test(product))throw new Error("Every MSI package must include a valid Windows product_code.");
+    const urlValue=String(p.url||"");
+    const parsed=new URL(urlValue);
+    if(parsed.protocol!=="https:"||!/^([a-f0-9]{64})$/i.test(String(p.sha256||"")))throw new Error("Each package requires an HTTPS URL and SHA-256 hash.");
+    return {id:String(p.id||"").slice(0,60),name:String(p.name||"Approved Windows prerequisite").slice(0,100),
+     type:"msi",url:urlValue,sha256:String(p.sha256).toLowerCase(),product_code:product};
+   });
+   const issuedAt=new Date().toISOString(),expiresAt=new Date(Date.now()+10*60*1000).toISOString();
+   const payload={schema_version:"1",job_id:job.id,request_id:job.local_lab_request_id,student_id:job.student_id,
+    course_id:job.course_id,course_name:job.course_name,issued_at:issuedAt,expires_at:expiresAt,guest_vm:guestVm,packages};
+   const pemBody=privatePem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\\s/g,"");
+   const privateBytes=Uint8Array.from(atob(pemBody),c=>c.charCodeAt(0));
+   const signingKey=await crypto.subtle.importKey("pkcs8",privateBytes,{name:"RSA-PSS",hash:"SHA-256"},false,["sign"]);
+   const payloadJson=JSON.stringify(payload);
+   const payloadBytes=new TextEncoder().encode(payloadJson);
+   const signature=await crypto.subtle.sign({name:"RSA-PSS",saltLength:32},signingKey,payloadBytes);
+   // Return the exact signed UTF-8 JSON string. The Windows runner verifies these
+   // exact bytes instead of re-serializing an object with PowerShell-specific rules.
+   return json({success:true,payload_json:payloadJson,signature:hex(signature),signature_algorithm:"RSA-PSS-SHA256"});
+  }
+  if(action==="lease_update"){
+   const jobId=String(b.job_id||"").trim();
+   const leaseToken=String(b.lease_token||"");
+   const mode=String(b.mode||"update");
+   if(!/^[0-9a-f]{64}$/.test(leaseToken))return json({success:false,error:"A valid job lease token is required."},401);
+   if(!/^[0-9a-f-]{36}$/i.test(jobId))return json({success:false,error:"A valid job ID is required."},400);
+   if(!["renew","update"].includes(mode))return json({success:false,error:"Unsupported lease update mode."},400);
+   const {data:rows,error}=await db.rpc("report_local_lab_job_v439",{
+    p_runner_id:r.id,p_job_id:jobId,p_lease_token:leaseToken,p_action:mode,
+    p_status:mode==="update"?String(b.status||"running"):null,
+    p_progress:mode==="update"?Math.max(0,Math.min(100,Number(b.progress)||0)):null,
+    p_message:mode==="update"?String(b.message||"Runner update").replace(/[\\r\\n\\t]+/g," ").slice(0,400):null,
+    p_step:mode==="update"?String(b.step||"").slice(0,80):null,
+    p_lease_seconds:600
+   });
+   if(error)throw error;
+   const job=Array.isArray(rows)?rows[0]:null;
+   if(!job)return json({success:false,error:"Lease update returned no job."},409);
+   return json({success:true,job});
+  }
+  if(action==="update"){
+   if(r.job_id)return json({success:false,error:"This runner is assigned to a lease-managed job. Use the authenticated lease_update action."},409);
+   const progress=Math.max(0,Math.min(100,Number(b.progress)||0)),status=String(b.status||"running");
+   if(!["running","verification","completed","failed","cancelled"].includes(status))return json({success:false,error:"Invalid job status"},400);
+   const message=String(b.message||"Runner update").replace(/[\r\n\t]+/g," ").slice(0,400);
+   const {data:job,error}=await db.from("local_lab_setup_jobs").update({status,progress,message,agent_id:r.device_id,agent_hostname:String(b.hostname||"").slice(0,120),agent_version:"v319",updated_at:now,completed_at:["completed","failed","cancelled"].includes(status)?now:null}).eq("id",r.job_id).eq("student_id",r.student_id).in("status",["queued","claimed","running","verification"]).select("id,status,progress").maybeSingle();
+   if(error)throw error;if(!job)return json({success:false,error:"No active job is assigned to this runner"},409);
+   await db.from("local_lab_runner_events").insert({runner_id:r.id,job_id:r.job_id,event_type:status,progress,message,details:{step:String(b.step||"").slice(0,80)}});
+   return json({success:true,job});
+  }
+  if(action==="status")return json({success:true,runner_id:r.id,status:r.status,job_id:r.job_id});
+  return json({success:false,error:"Unsupported runner action"},400);
+ }catch(e){
+  const info=errorInfo(e);
+  const requestId=crypto.randomUUID();
+  console.error("local-lab-runner",JSON.stringify({request_id:requestId,...info}));
+  return json({success:false,...info,request_id:requestId},500);
+ }
+});
