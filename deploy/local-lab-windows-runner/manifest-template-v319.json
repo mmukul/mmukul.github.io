@@ -1,0 +1,8 @@
+{
+  "schema_version": "1",
+  "packages": [],
+  "guest_vm": {
+    "provisioning_iso_url": "https://REPLACE-WITH-APPROVED-HOST/rocky-linux-unattended-local-lab.iso",
+    "provisioning_iso_sha256": "REPLACE_WITH_64_CHARACTER_SHA256"
+  }
+}
