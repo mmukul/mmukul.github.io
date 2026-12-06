@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "release": "v319",
+  "status": "approved-planning-profile-not-yet-enforced-by-vm-executor",
+  "provider": "VirtualBox",
+  "disk": {
+    "format": "VDI",
+    "allocation": "dynamically_allocated",
+    "initial_gb_is_planning_target": true,
+    "maximum_gb_is_planning_cap": true
+  },
+  "host_safety": {
+    "max_concurrent_local_lab_vms": 1,
+    "preserve_windows_reserve": true,
+    "check_available_memory_and_disk_before_provisioning": true,
+    "include_existing_vm_allocations": true,
+    "block_if_course_minimum_cannot_be_met": true,
+    "never_silently_reduce_below_course_minimum": true,
+    "fallback": [
+      "Cloud Lab",
+      "Browser-based Lab"
+    ],
+    "download_large_ai_models_only_on_demand": true,
+    "never_modify_or_delete_existing_user_vms_or_student_data": true
+  },
+  "courses": [
+    {
+      "course_key": "devops",
+      "course_name": "DevOps",
+      "disk_initial_gb": 20,
+      "disk_max_gb": 30,
+      "ram_target_gb": 4,
+      "ram_target_is_minimum": false
+    },
+    {
+      "course_key": "devsecops_practitioner",
+      "course_name": "DevSecOps Practitioner",
+      "disk_initial_gb": 25,
+      "disk_max_gb": 40,
+      "ram_target_gb": 6,
+      "ram_target_is_minimum": false
+    },
+    {
+      "course_key": "advanced_devsecops",
+      "course_name": "Advanced DevSecOps",
+      "disk_initial_gb": 30,
+      "disk_max_gb": 45,
+      "ram_target_gb": 8,
+      "ram_target_is_minimum": false
+    },
+    {
+      "course_key": "genai_llm_practitioner",
+      "course_name": "GenAI & LLM Practitioner",
+      "disk_initial_gb": 30,
+      "disk_max_gb": 50,
+      "ram_target_gb": 8,
+      "ram_target_is_minimum": false,
+      "notes": "8 GB+ may be required depending on selected model and workload; large models are on-demand."
+    },
+    {
+      "course_key": "ai_powered_devsecops",
+      "course_name": "AI-Powered DevSecOps",
+      "disk_initial_gb": 30,
+      "disk_max_gb": 50,
+      "ram_target_gb": 8,
+      "ram_target_is_minimum": false,
+      "notes": "8 GB+ may be required depending on selected model and workload; large models are on-demand."
+    }
+  ],
+  "validation_note": "Targets are initial planning values. Validate against the actual course manifest and host capability before provisioning. They are not guarantees of workload performance."
+}
