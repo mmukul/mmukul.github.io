@@ -1,0 +1,13 @@
+{
+  "schema_version": "1",
+  "packages": [],
+  "guest_vm": {
+    "provisioning_iso_url": "https://download.rockylinux.org/pub/rocky/10/isos/x86_64/Rocky-10.3-x86_64-minimal.iso",
+    "provisioning_iso_sha256": "878a3f92281d3eb91ca9d1a195794d47b5bce4e02a85f351c606709e98481cc4",
+    "installation_method": "kickstart",
+    "installation_type": "minimal",
+    "architecture": "x86_64",
+    "enable_ssh": true,
+    "guest_bootstrap": true
+  }
+}
