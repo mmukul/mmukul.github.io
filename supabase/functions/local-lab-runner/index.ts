@@ -162,6 +162,20 @@ Deno.serve(async req=>{
    return json({success:true,status:"online",runner_id:r.id});
   }
   if(action==="claim"){
+   // Refresh the authenticated runner heartbeat before evaluating claim readiness.
+   // This does not bypass consent, host preflight, manifest, or executor checks.
+   const claimHeartbeatAt = new Date().toISOString();
+   const {data:heartbeatRunner,error:heartbeatError} = await db
+    .from("local_lab_runners")
+    .update({status:"online",last_seen_at:claimHeartbeatAt})
+    .eq("id",r.id)
+    .eq("token_hash",await hash(supplied))
+    .is("revoked_at",null)
+    .select("id")
+    .maybeSingle();
+
+   if(heartbeatError) throw heartbeatError;
+   if(!heartbeatRunner) return json({success:false,error:"Runner registration is no longer active. Reconnect this computer."},401);
    // Keep jobs queued until both the signed executor and its lease-aware runner are deployed.
    // Merely enabling the legacy installer flag must never strand a learner job.
    const installerEnabled=Deno.env.get("LOCAL_LAB_INSTALLER_ENABLED")==="true";
