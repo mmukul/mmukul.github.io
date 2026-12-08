@@ -1,4 +1,4 @@
-// NextGen Local Lab Runner API v322. Runner tokens are random, hashed server-side, and revocable.
+// NextGen Local Lab Runner API v324 — lease RPC diagnostics. Runner tokens are random, hashed server-side, and revocable.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 const cors={"Access-Control-Allow-Origin":"*","Access-Control-Allow-Headers":"content-type,authorization,apikey,x-client-info,x-runner-token","Access-Control-Allow-Methods":"POST,OPTIONS"};
 const json=(v:unknown,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{...cors,"Content-Type":"application/json"}});
@@ -345,7 +345,20 @@ Deno.serve(async req=>{
     p_lease_seconds:600,
     p_health_report:requestedStatus==="completed"?healthReport:null
    });
-   if(error)throw error;
+   if(error){
+    // Emit a focused server-side record for the lease RPC failure.
+    // Never log the raw lease token.
+    console.error("local-lab-lease-update-rpc-failed",JSON.stringify({
+     action:"lease_update",
+     rpc:"report_local_lab_job_v440",
+     runner_id:r.id,
+     job_id:jobId,
+     mode,
+     requested_status:requestedStatus,
+     ...errorInfo(error)
+    }));
+    throw error;
+   }
    const job=Array.isArray(rows)?rows[0]:null;
    if(!job)return json({success:false,error:"Lease update returned no job."},409);
    return json({success:true,job});
@@ -366,7 +379,17 @@ Deno.serve(async req=>{
   const info=errorInfo(e);
   const requestId=crypto.randomUUID();
   console.error("local-lab-runner",JSON.stringify({request_id:requestId,action:actionName,...info}));
-  // Return a correlation ID and safe diagnostic fields; server logs retain the full database error.
-  return json({success:false,error:"Local Lab backend operation failed. Share the request ID with the administrator.",request_id:requestId,action:actionName,code:info.code},500);
+  // Return actionable database diagnostics to the authenticated runner.
+  // Do not include credentials, request headers, or lease tokens.
+  return json({
+   success:false,
+   error:"Local Lab backend operation failed.",
+   request_id:requestId,
+   action:actionName,
+   code:info.code||null,
+   diagnostic_message:info.error,
+   diagnostic_details:info.details||null,
+   diagnostic_hint:info.hint||null
+  },500);
  }
 });
