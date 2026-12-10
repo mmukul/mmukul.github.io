@@ -1,0 +1,128 @@
+{
+  "schema_version": "1",
+  "packages": [],
+  "guest_packages_by_course": {
+    "devops": [
+      "git",
+      "java-17-openjdk-devel"
+    ],
+    "devsecops_practitioner": [
+      "git",
+      "java-17-openjdk-devel"
+    ],
+    "advanced_devsecops": [
+      "git",
+      "java-17-openjdk-devel"
+    ],
+    "genai_llm_practitioner": [
+      "git",
+      "python3",
+      "python3-pip"
+    ],
+    "ai_powered_devsecops": [
+      "git",
+      "python3",
+      "python3-pip",
+      "java-17-openjdk-devel"
+    ]
+  },
+  "guest_vm": {
+    "provisioning_iso_url": "https://download.rockylinux.org/pub/rocky/10/isos/x86_64/Rocky-10.3-x86_64-minimal.iso",
+    "provisioning_iso_sha256": "878a3f92281d3eb91ca9d1a195794d47b5bce4e02a85f351c606709e98481cc4",
+    "installation_method": "kickstart",
+    "installation_type": "minimal",
+    "architecture": "x86_64",
+    "enable_ssh": true,
+    "guest_bootstrap": true
+  },
+  "guest_package_stages_by_course": {
+    "devops": {
+      "pre_packages": [
+        "ca-certificates",
+        "curl",
+        "tar",
+        "unzip"
+      ],
+      "course_packages": [
+        "git",
+        "java-17-openjdk-devel"
+      ],
+      "post_packages": [
+        "bash-completion",
+        "jq",
+        "vim-minimal"
+      ]
+    },
+    "devsecops_practitioner": {
+      "pre_packages": [
+        "ca-certificates",
+        "curl",
+        "tar",
+        "unzip"
+      ],
+      "course_packages": [
+        "git",
+        "java-17-openjdk-devel"
+      ],
+      "post_packages": [
+        "bash-completion",
+        "jq",
+        "vim-minimal"
+      ]
+    },
+    "advanced_devsecops": {
+      "pre_packages": [
+        "ca-certificates",
+        "curl",
+        "tar",
+        "unzip"
+      ],
+      "course_packages": [
+        "git",
+        "java-17-openjdk-devel"
+      ],
+      "post_packages": [
+        "bash-completion",
+        "jq",
+        "vim-minimal"
+      ]
+    },
+    "genai_llm_practitioner": {
+      "pre_packages": [
+        "ca-certificates",
+        "curl",
+        "tar",
+        "unzip"
+      ],
+      "course_packages": [
+        "git",
+        "python3",
+        "python3-pip"
+      ],
+      "post_packages": [
+        "bash-completion",
+        "jq",
+        "vim-minimal"
+      ]
+    },
+    "ai_powered_devsecops": {
+      "pre_packages": [
+        "ca-certificates",
+        "curl",
+        "tar",
+        "unzip"
+      ],
+      "course_packages": [
+        "git",
+        "python3",
+        "python3-pip",
+        "java-17-openjdk-devel"
+      ],
+      "post_packages": [
+        "bash-completion",
+        "jq",
+        "vim-minimal"
+      ]
+    }
+  }
+}
