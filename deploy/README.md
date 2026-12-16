@@ -1,0 +1,44 @@
+# NextGen Local Lab installer build and publishing
+
+## One-command workflow (Windows x64)
+
+From the repository root, run:
+
+```powershell
+.\deploy\Build-LocalLab-Installer.ps1
+```
+
+The script:
+1. Checks the installer project and embedded runner/profile resources.
+2. Restores and publishes the self-contained .NET 8 Windows x64 application.
+3. Validates that `deploy/downloads/NextGen-LocalLab-Setup.exe` exists and has a Windows executable signature.
+4. Copies the same executable to the website-root `downloads/NextGen-LocalLab-Setup.exe`.
+5. Verifies both copies have identical SHA-256 hashes.
+
+## Required paths
+
+- Build artifact: `deploy/downloads/NextGen-LocalLab-Setup.exe`
+- Website artifact: `downloads/NextGen-LocalLab-Setup.exe`
+- Public URL: `https://nextgendevsecops.in/downloads/NextGen-LocalLab-Setup.exe`
+
+Keep these two `downloads/` locations. The first is the requested deployment-package artifact; the second is the static website path used by the Student Portal.
+
+## Existing deployment folders
+
+Do not remove or rename:
+- `deploy/local-lab-windows-runner/`
+- `deploy/vps-agent/`
+
+The runner source in `deploy/local-lab-windows-runner/` remains available for maintenance/deployment. The installer embeds its own runner and course profile resources from:
+`installer/NextGen.LocalLab.Setup/Resources/`
+
+## Publish the website
+
+The script prepares the website-root file locally. It does not authenticate to GitHub or deploy the website remotely. Commit and push the repository-root `downloads/NextGen-LocalLab-Setup.exe` along with the website changes using your normal deployment process.
+
+After deployment, verify:
+- The URL above returns HTTP 200.
+- The response downloads a non-empty `.exe`.
+- The downloaded file's SHA-256 matches the locally built artifact.
+
+No placeholder EXE is generated. If the .NET 8 SDK is missing or compilation fails, the build script stops with an error.
